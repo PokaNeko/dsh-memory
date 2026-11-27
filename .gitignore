@@ -5,6 +5,10 @@ stub-data/
 # 本机实例的存量卡归类映射（键是工作区、值是你自己的 card id，只属于本机）
 scripts/ws-map.json
 
+# 工程侧施工清单与手工备份（含本机路径，不属于发布内容）
+施工清单*
+*.bak-*
+
 # 依赖与临时产物
 node_modules/
 *.tmp

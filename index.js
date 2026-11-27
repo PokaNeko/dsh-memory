@@ -111,17 +111,19 @@ export const Config = z.object({
 	dirtyGate: z.boolean().default(true).volatile().description('脏度门控（C1）：维护定时器到点时库没有新变化（脏度<阈值）就跳过 LLM 步（合并/过期），只跑轻量步，不烧 token'),
 	dirtyThreshold: z.number().step(1).min(1).default(20).volatile().description('脏度阈值（C1）：写入/更新/软删累计这么多次才在维护期跑 LLM 步（≈一天的写入量）'),
 	noopSkip: z.boolean().default(false).volatile().description('提取 noop 节奏（C2）：连续 2 轮提取零产出就跳过后续提取（连跳上限 3 轮、窗口满或显式 remember 立即恢复，游标不丢消息）；qwen-code 同款默认关，等验证后再开'),
-	exportDir: z.string().default('').volatile().description('记忆导出目录（v0.4）：维护期自动导出快照（24h 节流）+ /memory export 手动导出；留空=不导出。建议 C:\\Users\\lanyi\\.dsh\\workspace\\memory-export'),
+	exportDir: z.string().default('').volatile().description('记忆导出目录（v0.4）：维护期自动导出快照（24h 节流）+ /memory export 手动导出；留空=不导出。建议 <工作区>\\memory-export'),
 	exportFormat: z.string().default('md').volatile().description('导出格式：md（人读，scope/tier 分节）/ json（cards.json 同构快照）'),
 
 	// ---- 热层与权重 ----
 	hotBudgetChars: z.number().step(1).min(200).default(2000).description('hot 块字符预算'),
 	hotMaxCards: z.number().step(1).min(1).default(15).description('hot 块最大卡片数'),
-	halfLifeDays: z.number().min(0.1).default(7).description('普通事实的新鲜度半衰期（天）'),
-	commitmentHalfLifeDays: z.number().min(1).default(90).description('约定/承诺的半衰期（天）'),
+	halfLifeDays: z.number().min(0.1).default(7).description('新鲜度半衰期（天）：v1.1.0 起所有类别一视同仁，承诺类靠命中延长寿命（halfLifeBoost），不靠标签豁免'),
+	hotTenureDays: z.number().step(1).min(1).default(7).description('hot 任期（天，MemOS 式）：常驻卡闲置超过此天数就让出席位回 warm；老卡回 hot 只能靠召回刷新访问时间'),
+	hotTenureReview: z.boolean().default(true).volatile().description('任期复核（agent 决策的唯一入口）：任期到期的 hot 卡交 LLM 判 keep/demote/archive，keep 刷新任期；关掉则纯机械降级'),
 	promoteScore: z.number().min(0).max(1).default(0.55).description('升 hot 的调度分阈值'),
 	demoteScore: z.number().min(0).max(1).default(0.12).description('降 cold 的调度分阈值'),
-	reinforceDelta: z.number().min(0).max(1).default(0.05).description('命中一次的重要性增幅'),
+	halfLifeBoostMax: z.number().min(1).default(30).description('命中延寿上限（天，MemoryBank S+1）：每次召回半衰期 +1 封顶此值——真被反复提起的记忆才长寿，上限防永久豁免'),
+	importanceDecay: z.number().min(0).max(1).default(0.05).description('importance 回落步长：闲置超过一个有效半衰期的活跃卡每轮维护缓降此值，下限为写入时初值'),
 	pinnedImportance: z.number().min(0).max(1).default(0.8).description('显式"记住"的重要性下限'),
 	noneAddThreshold: z.number().min(0).max(1).default(0.5).description('NONE 兜底阈值：新事实与所有旧卡相似度都低于此值时强制 ADD（防 4B 误判）'),
 
@@ -193,10 +195,12 @@ export function apply(ctx, config) {
 		hotBudgetChars: 2000,
 		hotMaxCards: 15,
 		halfLifeDays: 7,
-		commitmentHalfLifeDays: 90,
+		hotTenureDays: 7,
+		hotTenureReview: true,
 		promoteScore: 0.55,
 		demoteScore: 0.12,
-		reinforceDelta: 0.05,
+		halfLifeBoostMax: 30,
+		importanceDecay: 0.05,
 		pinnedImportance: 0.8,
 		noneAddThreshold: 0.5,
 		reinforceMinRelevance: 0.5,
@@ -237,10 +241,9 @@ export function apply(ctx, config) {
 		dshModel: '',
 		exportFormat: 'md'
 	};
-	/** 引擎固定参数（不暴露为配置）。v0.4.8：召回三权重移入 Config（上面 SCALAR_DEFAULTS）。 */
+	/** 引擎固定参数（不暴露为配置）。v0.4.8：召回三权重移入 Config（上面 SCALAR_DEFAULTS）。v1.1.0：maxImportance 随 reinforce 改造移除（importance 不再封顶上涨）。 */
 	const FIXED_CONFIG = {
 		dataDir,
-		maxImportance: 1,
 		pythonTimeoutMs: 180000
 	};
 
@@ -452,7 +455,8 @@ export function apply(ctx, config) {
 			const stats = await backend.maintenance();
 			await refreshHot();
 			void debugLog(`维护完成 ${JSON.stringify(stats)}`); // v0.3.4：debug.log 是唯一真相源，统计也落这里
-			if (stats.promoted || stats.demoted || stats.evicted || stats.merged) {
+			if (stats.promoted || stats.demoted || stats.evicted || stats.merged
+				|| stats.tenureOut || stats.tenureKeep || stats.tenureArchived || stats.decayed) {
 				logger.info?.(`dsh-memory: 维护完成 ${JSON.stringify(stats)}`);
 			}
 			return stats;
@@ -959,6 +963,10 @@ export function apply(ctx, config) {
 		yield ctx.commands.register({
 			name: 'memory',
 			description: '长期记忆：直接输入查看状态；recall <查询> / remember <内容> / list / merge [--apply] / maintenance / export / cold <关键词>',
+			// input 声明是**必须**的：宿主客户端的命令判定表只把带 input 的命令当作"可带参数"，
+			// 没有它时 `/memory recall xxx` 整行会被当成普通消息发给模型，日志里连 command/run 都没有。
+			// （和 dsh-companion v0.12.3 同一个坑，2026-11-15 实测确认。）
+			input: { hint: 'recall <查询> ｜ remember <内容> ｜ list ｜ merge [--apply] ｜ maintenance ｜ export ｜ cold <关键词>' },
 			handler: async (invocation) => {
 				const raw = String(invocation?.rawInput ?? '').trim();
 				const [verb, ...rest] = raw.split(/\s+/);

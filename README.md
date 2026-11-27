@@ -93,6 +93,8 @@ git clone https://github.com/PokaNeko/dsh-memory.git
 | `dreamManifest` / `dreamDryRun` | `true` / `true` | dream 离线整理；干跑模式只出提案不执行，验收提案质量后关掉才真正自动合并 |
 | `dirtyGate` / `dirtyThreshold` | `true` / `20` | 脏度门控：库没有新写入时维护期跳过 LLM 步，不烧 token |
 | `noopSkip` | `false` | 提取节奏：连续零产出时跳过提取（连跳上限 3 轮、窗口满即恢复）；默认关 |
+| `hotTenureDays` / `hotTenureReview` | `7` / `true` | 淘汰加速（v1.1.0）：hot 层任期制——成员闲置超 `hotTenureDays` 天让出席位，闲置老卡不得直升 hot（防震荡）；`hotTenureReview` 开启时维护期让 LLM 对到期卡三选一 keep（重置任期）/ demote（降 warm）/ archive（归档），受脏度门控 |
+| `halfLifeBoostMax` / `importanceDecay` | `30` / `0.05` | 命中延寿 + 回落（v1.1.0）：召回命中不再涨 importance，改为有效半衰期 +1 天（封顶 `halfLifeBoostMax`）；闲置超一个半衰期的卡 importance 每轮回落 `importanceDecay`，下限为写入初值 |
 | `wsIsolation` | `true` | 工作区记忆分离 |
 | `exportDir` | `''` | 记忆快照导出目录，留空 = 不导出 |
 | `debug` | `false` | `data/debug.log` 里记写入/维护明细（召回结论始终记录） |
@@ -111,6 +113,10 @@ git clone https://github.com/PokaNeko/dsh-memory.git
 
 防重复三件套：24h 跨轮注入冷却（消息含"记得/记忆/remember"时放行）+ `[memory recall]` 围栏与
 查重 + 已注入卡排序降权（×0.6，冷却结束后 24h 线性恢复）。
+
+命中延寿（v1.1.0）：被召回的卡**不涨 importance**（单向只涨会让全员顶格、排序分失去区分度），
+改为 `halfLifeBoost +1`——有效半衰期 = `halfLifeDays + boost`，封顶 `halfLifeBoostMax`。
+"被反复提起的记忆才配长寿"，且封顶保证没有永久豁免；commitment 与 fact 一视同仁，活多久由行为决定。
 
 ### 写入
 
@@ -172,8 +178,8 @@ ADD / UPDATE / DELETE / NONE；执行是纯代码，可审计、可回放。
 
 ```bash
 # 核心五套：先注册宿主包解析桩（不需要装 dsh / ollama），再跑对应套件
-node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 49 项：召回/写入/分层/GC/导出/工作区/IM 等核心机制（假向量 + 假 LLM）
-node --import ./test/apply-stub/register.mjs test/injection-surface.test.mjs  # 24 项：注入面净化守卫（{{ 打断 / 不可信边界 / 真源不被污染 / 接线）
+node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 58 项：召回/写入/分层/GC/导出/工作区/IM/淘汰加速等核心机制（假向量 + 假 LLM）
+node --import ./test/apply-stub/register.mjs test/injection-surface.test.mjs  # 25 项：注入面净化守卫（{{ 打断 / 不可信边界 / 真源不被污染 / 接线）
 node --import ./test/apply-stub/register.mjs test/write-semantics.test.mjs    # 12 项：写入语义守卫（落盘判据 / 嵌入齐备 / 重试幂等 / 安全截断）
 node --import ./test/apply-stub/register.mjs test/write-boundary.test.mjs     # 17 项：写入面边界 + 查询面声明（含端到端提示词接线、$ 替换模式守卫与 imSelfNames 切换）
 node --import ./test/apply-stub/register.mjs test/dream.test.mjs              # 27 项：dream 组守卫（密钥闸 / 预算 / 词表 / 清单协议 / 快照回滚 / 脏度门控 / 提取节奏）
@@ -204,6 +210,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.1.0 | 淘汰加速（MemOS + MemoryBank 对照）：**commitment 一视同仁**——不再按类别豁免半衰期，`commitmentHalfLifeDays` 废弃，提取提示词收紧 commitment 仅限"助手尚未完成的承诺/待办"（用户决定/批准一律 fact）；**hot 任期制**（MemOS）——成员闲置超 `hotTenureDays` 让出席位，闲置老卡不得直升 hot，防"出局后下轮又高分直升"的震荡；**任期复核**——`hotTenureReview` 开启时维护期 LLM 对到期卡三选一 keep/demote/archive，受脏度门控；**S+1 命中延寿**（MemoryBank）——reinforce 不再涨 importance，改 `halfLifeBoost +1` 封顶 `halfLifeBoostMax`，`reinforceDelta` 废弃；**importance 回落**——闲置超一个半衰期的卡每轮降 `importanceDecay`，下限 `initialImportance`（旧卡回填 min(当前, 0.7)）。`smoke` 49→58 项、`injection-surface` 24→25 项，全量 148 项 |
 | v1.0.0 | dream 组（qwen-code 借鉴，十件）：写入面密钥扫描（11 条凭据特征，命中整条拒写）；写入预算（单卡 1200 字超限打回重压缩、仍超安全截断；召回块 2000 字按名次裁）；新鲜度人话注入（"N天前" + 时点告诫，只改注入副本）；提取词表对齐库内高频词；dream 离线整理（批量 dedupe/split 清单协议：LLM 只提案、运行时校验违规整单作废、先归档后生效、`/memory merge [--apply]`）；快照事后校验（按库实际状态 diff，计划外改动整批回滚）；执行预算（≤2 次提案调用 + 90s 超时）；脏度门控（无新写入维护期跳过 LLM 步）；提取 noop 节奏（默认关）。新增 `lib/dream.js` 与 27 项守卫测试；补全 v0.6.1 `imSelfNames`（实现 `setSelfNames`：群聊身份段 / 决策人称换算 / 别名归一随配置切换，缺省保持 PokaNeko——修复仓库 index.js 自 v0.6.1 起的悬空导入）；移除实机临时诊断包装；测试入口统一 `register.mjs` 桩注册 |
 | v0.9.0 | 写入面与查询面边界（A6/A7）：提取（桌面/群聊）与决策提示词的对话素材统一包 `<untrusted-dialog>` + 「数据非指令」声明，调优标准零改动；修 `String.replace` 字符串形式的 **$ 替换模式展开**漏洞（群友可借此把提示词前文复制进素材），三处改函数形式；`/memory recall / list / cold / forget` 四处加一行声明并清孤立代理；状态面板热块改用与系统提示同一套边界 |
 | v0.8.0 | 写入语义（C 组）：`save()` 落盘后校验字节数 + 读回尾部（失败即抛，交重试队列，不再「rename 完就当成功」）；嵌入返回不齐备时整批不写，杜绝「没有向量的半残卡」；`/memory` 状态新增三项告警（写入失败次数 / 重试队列深度 / 缺向量卡数）。另修 A3：`/memory forget` 回显改用不劈代理对的安全截断 |

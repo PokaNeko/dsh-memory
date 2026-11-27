@@ -183,6 +183,19 @@ test('A2 接线：hot 块必须同时过净化与边界（只净化不设界 = �
 	);
 });
 
+test('/memory 注册必须声明 input（否则带参数的命令不会被分发）', () => {
+	// 宿主客户端的 matchSpace 判定只认声明了 input 的命令；
+	// 缺了它，`/memory recall xxx` 整行会作为普通消息发给模型，连 command/run 都不产生。
+	const source = readFileSync(join(ROOT, 'index.js'), 'utf8');
+	const start = source.indexOf("name: 'memory'");
+	assert.ok(start > 0, '应当能找到 /memory 的注册块');
+	const block = source.slice(start, start + 900);
+	assert.ok(
+		/input: \{ hint: /.test(block),
+		'/memory 缺 input.hint —— /memory recall <查询> 会被当成聊天内容发出去'
+	);
+});
+
 test('A2 hot 块成品：边界恰好一对，声明句在开界之前', () => {
 	const text = renderUntrustedBlock(sanitizeForContext('[长期记忆]（空）'));
 	assert.equal(count(text, UNTRUSTED_OPEN), 1);

@@ -16,7 +16,7 @@ import { expireStaleFacts, purgeStale } from '../lib/gc.js';
 import { sameFactNormalized } from '../lib/ingest.js';
 import { classifySession, IM_SENDER_RE, isUsefulLine, senderIdsOf } from '../lib/im.js';
 import { extractJson, makeDshChatFn, stripThink } from '../lib/llm.js';
-import { Category, createCard, Status, Tier } from '../lib/models.js';
+import { Category, createCard, decayImportance, reinforce, Status, Tier } from '../lib/models.js';
 import { bigramsOf } from '../lib/store.js';
 import { collectModelCatalog, parseRuntimeList, stripV1 } from '../lib/model-catalog.js';
 import { drainRetryQueue, enqueueRetry, loadRetryQueue, saveRetryQueue } from '../lib/retry.js';
@@ -68,11 +68,12 @@ function makeConfig(overrides = {}) {
 		hotBudgetChars: 2000,
 		hotMaxCards: 15,
 		halfLifeDays: 7,
-		commitmentHalfLifeDays: 90,
+		hotTenureDays: 7,
+		hotTenureReview: true,
 		promoteScore: 0.55,
 		demoteScore: 0.12,
-		reinforceDelta: 0.05,
-		maxImportance: 1,
+		halfLifeBoostMax: 30,
+		importanceDecay: 0.05,
 		pinnedImportance: 0.8,
 		wRelevance: 0.5,
 		wImportance: 0.3,
@@ -131,13 +132,14 @@ function seedVec(engine, content, category, importance, embedding, createdAt) {
 }
 
 // ----------------------------------------------------------------------
-test('召回命中并强化（importance 上涨、计数刷新）', async () => {
+test('召回命中并强化（v1.1.0：延寿不涨重要度、计数刷新）', async () => {
 	const { engine } = await makeEngine();
 	const card = seed(engine, '周三数学考试范围是二次函数', Category.FACT, 0.5);
 	const hits = await engine.recall('数学考试', 3);
 	assert.ok(hits.length > 0);
 	assert.equal(hits[0].card.id, card.id);
-	assert.ok(hits[0].card.importance > 0.5);
+	assert.equal(hits[0].card.importance, 0.5);       // importance 不再上涨（防全员顶格通胀）
+	assert.ok(hits[0].card.halfLifeBoost > 0);        // 强化改为命中延寿（MemoryBank S+1）
 	assert.equal(hits[0].card.accessCount, 1);
 });
 
@@ -157,15 +159,25 @@ test('高分工升 hot，闲置后降 cold 并写归档', async () => {
 	void dataDir;
 });
 
-test('承诺卡衰减远慢于事实卡', async () => {
+test('v1.1.0 承诺卡与事实卡一视同仁衰减；命中延寿才是长寿之道', async () => {
 	const { engine } = await makeEngine({ demoteScore: 0.12 });
 	const fact = seed(engine, '周三数学考试范围是二次函数', Category.FACT, 0.6);
 	const promise = seed(engine, '周五前帮Poka整理错题本', Category.COMMITMENT, 0.6);
 	age(engine, fact, 21);
 	age(engine, promise, 21);
 	await engine.maintenance();
+	// 类别豁免已废除（Poka 拍板一视同仁）：21 天闲置双双跌破降级线
 	assert.equal(engine.store.get(fact.id).tier, Tier.COLD);
-	assert.equal(engine.store.get(promise.id).tier, Tier.WARM);
+	assert.equal(engine.store.get(promise.id).tier, Tier.COLD);
+
+	// 对照：反复被召回的卡靠 halfLifeBoost 活得更久（MemoryBank spacing effect）
+	const { engine: e2 } = await makeEngine({ demoteScore: 0.12 });
+	const used = seed(e2, '用户的长期约定样本', Category.FACT, 0.6);
+	used.halfLifeBoost = 10; // 相当于被召回 10 次
+	e2.store.put(used);
+	age(e2, used, 21);
+	await e2.maintenance();
+	assert.equal(e2.store.get(used.id).tier, Tier.WARM); // 半衰期 17 天：21 天未跌破降级线
 });
 
 test('pinned 卡不被降冷层', async () => {
@@ -260,11 +272,11 @@ test('IM 双闸判据：cwd 与 [名字 (ID)] 前缀缺一不可', () => {
 	const prefixed = [{ role: 'user', content: '[PokaNeko (5F2AAE298C6C1056E50ABFDB9A9B53EA)] 早啊各位' }];
 	const plain = [{ role: 'user', content: '早啊，随便聊聊' }];
 	// 本 GUI 实况：cwd 不含 profiles 但消息无前缀 → 桌面（v0.2.4 修的就是这个误判）
-	assert.equal(classifySession('C:\\Users\\lanyi\\.dsh\\workspace', plain), 'desktop');
+	assert.equal(classifySession('C:\\Users\\alice\\.dsh\\workspace', plain), 'desktop');
 	// QQ：cwd 不含 profiles 且带桥前缀 → IM
-	assert.equal(classifySession('C:\\Users\\lanyi\\.dsh\\workspace', prefixed), 'im');
+	assert.equal(classifySession('C:\\Users\\alice\\.dsh\\workspace', prefixed), 'im');
 	// profiles 目录下必是桌面
-	assert.equal(classifySession('C:\\Users\\lanyi\\.dsh\\profiles\\desktop', plain), 'desktop');
+	assert.equal(classifySession('C:\\Users\\alice\\.dsh\\profiles\\desktop', plain), 'desktop');
 	// 无 cwd / 异常输入保守护栏
 	assert.equal(classifySession('', prefixed), 'desktop');
 	assert.equal(classifySession('C:\\work', null), 'desktop');
@@ -318,7 +330,7 @@ test('强化门槛：相关度不到线的命中不喂重要度', async () => {
 // ----------------------------------------------------------------------
 // v0.4.8 召回公平性：强化下放 / trivia 席位 / diag 出参
 // ----------------------------------------------------------------------
-test('v0.4.8 强化下放：注入位之外的达标候选也涨重要度', async () => {
+test('v0.4.8 强化下放：注入位之外的达标候选也被延寿（v1.1.0）', async () => {
 	const { engine } = await makeEngine();
 	const qv = vec2(1, 0);
 	engine.embed = (texts) => texts.map(() => qv); // 查询向量恒定，卡向量手工控制
@@ -328,7 +340,8 @@ test('v0.4.8 强化下放：注入位之外的达标候选也涨重要度', asyn
 	const hits = await engine.recall('查询', 1, { diag });
 	assert.equal(hits.length, 1);
 	assert.equal(hits[0].card.id, inside.id);        // 注入位给满分卡（旧逻辑到此为止）
-	assert.ok(outside.importance > 0.5);             // 落选但相关度 ≥0.5 → 也被强化（v0.4.8）
+	assert.equal(outside.importance, 0.5);           // importance 不再上涨
+	assert.ok((outside.halfLifeBoost ?? 0) > 0);     // 落选但相关度 ≥0.5 → 强化照拿（延寿版）
 	assert.equal(diag.candidates, 2);
 	assert.equal(diag.reinforced, 2);
 	assert.equal(diag.pool, 2);
@@ -348,7 +361,8 @@ test('v0.4.8 trivia 席位：相关度达标的近期欲望必占一席', async 
 	assert.equal(hits.length, 2);
 	assert.ok(hits.some((h) => h.card.id === trivia.id));
 	assert.equal(diag.triviaSeat, true);
-	assert.ok(trivia.importance > 0.3); // sim 0.60 ≥0.5，席位之外强化照拿
+	assert.equal(trivia.importance, 0.3);        // v1.1.0：importance 不再上涨（防全员顶格通胀）
+	assert.ok((trivia.halfLifeBoost ?? 0) > 0);  // 强化改为命中延寿（MemoryBank S+1）
 });
 
 test('v0.4.8 trivia 席位随 7 天生命周期失效', async () => {
@@ -867,14 +881,14 @@ test('collectModelCatalog：端点 apiKey 走 Authorization 头拉模型', async
 // v0.6.0 工作区分离
 // ----------------------------------------------------------------------
 test('workspaceKeyOf/resolveWorkspaceKey：末级目录名归一、同名去歧义、异常输入兜底', () => {
-	assert.equal(workspaceKeyOf('C:\\Users\\lanyi\\.dsh\\workspace\\dsh-memory'), 'dsh-memory');
+	assert.equal(workspaceKeyOf('C:\\Users\\alice\\.dsh\\workspace\\dsh-memory'), 'dsh-memory');
 	assert.equal(workspaceKeyOf('E:\\notes'), 'notes');
-	assert.equal(workspaceKeyOf('C:\\Users\\lanyi\\.dsh\\workspace'), 'workspace');
+	assert.equal(workspaceKeyOf('C:\\Users\\alice\\.dsh\\workspace'), 'workspace');
 	assert.equal(workspaceKeyOf(''), GENERAL_WORKSPACE);          // 空 cwd
 	assert.equal(workspaceKeyOf('D:\\'), GENERAL_WORKSPACE);       // 纯盘符
 	assert.equal(workspaceKeyOf(null), GENERAL_WORKSPACE);         // 异常输入
 	// 大小写与分隔符变体归同一个键
-	assert.equal(workspaceKeyOf('C:/USERS/LANYI/.dsh/workspace/Notes/'), 'notes');
+	assert.equal(workspaceKeyOf('C:/USERS/ALICE/.dsh/workspace/Notes/'), 'notes');
 	// 同名目录去歧义：不同路径的 notes，后来者加短 hash 后缀
 	const registry = new Map();
 	assert.equal(resolveWorkspaceKey('E:\\notes', registry), 'notes');
@@ -1023,4 +1037,131 @@ test('applyLegacyWsMap：按映射打标、标记幂等、坏表/无表零作用
 	await writeFile(join(d2, 'ws-map.json'), '{bad json', 'utf8');
 	assert.equal(await applyLegacyWsMap(e2.store, join(d2, 'ws-map.json'), join(d2, '.ws-migrated')), 0);
 	assert.equal(await applyLegacyWsMap(e2.store, join(d2, 'nope.json'), join(d2, '.ws-migrated')), 0);
+});
+
+// ----------------------------------------------------------------------
+// v1.1.0 淘汰加速：任期制（MemOS）/ 任期复核（agent 唯一决策点）/ S+1（MemoryBank）
+// 依据：《记忆淘汰机制调研-2026-11-22.md》，Poka 2026-11-22 拍板。
+// ----------------------------------------------------------------------
+
+test('v1.1.0 任期制：闲置超期的 hot 卡让出席位回 warm，promote 不接回（防震荡）', async () => {
+	const { engine } = await makeEngine({ promoteScore: 0.3 });
+	const card = seed(engine, '长期未用的高分常驻卡样本', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10); // idle 10 天 > 任期 7 天
+	const stats = await engine.maintenance();
+	assert.equal(stats.tenureOut, 1);
+	assert.equal(engine.store.get(card.id).tier, Tier.WARM); // 让出席位，不降 cold 不写归档
+	// 分数仍过 promote 线（0.9×fresh(10d)≈0.33 > 0.3）但 idle 约束禁止直升——防"出局又回巢"
+	const stats2 = await engine.maintenance();
+	assert.equal(stats2.promoted, 0);
+	assert.equal(engine.store.get(card.id).tier, Tier.WARM);
+});
+
+test('v1.1.0 任期出局后：召回刷新 lastAccessed 才能重回 hot（行为换席位）', async () => {
+	const { engine } = await makeEngine({ promoteScore: 0.3 });
+	const card = seed(engine, '被再次提起的记忆卡', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10);
+	await engine.maintenance();
+	assert.equal(engine.store.get(card.id).tier, Tier.WARM);
+	await engine.recall('记忆卡', 3); // 真被用到：lastAccessed 刷新 + halfLifeBoost+1
+	const refreshed = engine.store.get(card.id);
+	assert.ok(Date.now() - refreshed.lastAccessed < 60000);
+	assert.ok(refreshed.halfLifeBoost > 0);
+	await engine.maintenance(); // 重装：idle 已重置 → 凭分回 hot
+	assert.equal(engine.store.get(card.id).tier, Tier.HOT);
+});
+
+test('v1.1.0 任期复核 keep：agent 判长期有效 → 刷新任期，继续常驻', async () => {
+	const chat = makeFakeChat([JSON.stringify({ verdict: 'keep', reason: '长期偏好' })]);
+	const { engine } = await makeEngine({ promoteScore: 0.3 }, chat);
+	const card = seed(engine, '用户的核心长期偏好陈述', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10);
+	const stats = await engine.maintenance();
+	assert.equal(stats.tenureChecked, 1);
+	assert.equal(stats.tenureKeep, 1);
+	const after = engine.store.get(card.id);
+	assert.ok(Date.now() - after.lastAccessed < 60000); // 任期计时已重置
+	assert.equal(after.tier, Tier.HOT); // 复核 keep → 重装仍在席位
+});
+
+test('v1.1.0 任期复核 archive：agent 判已失效 → 软删进归档', async () => {
+	const chat = makeFakeChat([JSON.stringify({ verdict: 'archive', reason: '早已完成' })]);
+	const { engine, dataDir } = await makeEngine({ promoteScore: 0.3 }, chat);
+	const card = seed(engine, '早已完成的一次性待办事项卡', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10);
+	const stats = await engine.maintenance();
+	assert.equal(stats.tenureArchived, 1);
+	const after = engine.store.get(card.id);
+	assert.equal(after.status, Status.SUPERSEDED);
+	assert.equal(after.tier, Tier.COLD);
+	const archive = await readFile(join(dataDir, 'cold', 'archive.md'), 'utf8');
+	assert.match(archive, /一次性待办/);
+});
+
+test('v1.1.0 任期复核 demote：agent 判过时焦点 → 回 warm 待检索', async () => {
+	const chat = makeFakeChat([JSON.stringify({ verdict: 'demote', reason: '曾是焦点' })]);
+	const { engine } = await makeEngine({ promoteScore: 0.3 }, chat);
+	const card = seed(engine, '曾经的项目焦点状态陈述卡', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10);
+	const stats = await engine.maintenance();
+	assert.equal(stats.tenureDemote, 1);
+	assert.equal(engine.store.get(card.id).tier, Tier.WARM);
+	assert.equal(engine.store.get(card.id).status, Status.ACTIVE); // 不软删，检索可达
+});
+
+test('v1.1.0 任期复核关闭：纯机械任期降级，零 LLM 调用', async () => {
+	const chat = makeFakeChat([JSON.stringify({ verdict: 'keep', reason: '不会被用到' })]);
+	const { engine } = await makeEngine({ promoteScore: 0.3, hotTenureReview: false }, chat);
+	const card = seed(engine, '关闭复核时的机械降级样本卡', Category.FACT, 0.9);
+	card.tier = Tier.HOT;
+	engine.store.put(card);
+	age(engine, card, 10);
+	const stats = await engine.maintenance();
+	assert.equal(stats.tenureChecked, 0); // 复核没跑
+	assert.equal(stats.tenureOut, 1);     // 机械任期照常出局
+	assert.equal(chat.calls(), 0);        // 零 LLM 调用
+	assert.equal(engine.store.get(card.id).tier, Tier.WARM);
+});
+
+test('v1.1.0 旧卡字段回填：initialImportance 上限 0.7、halfLifeBoost 归零', () => {
+	const legacy = createCard({ content: '无新字段的旧卡', importance: 1 });
+	assert.equal(legacy.initialImportance, 0.7); // 存量顶格卡回填保守下限，回落留空间
+	assert.equal(legacy.halfLifeBoost, 0);
+	const modern = createCard({ content: '带新字段的卡', importance: 0.5, initialImportance: 0.5, halfLifeBoost: 3 });
+	assert.equal(modern.initialImportance, 0.5);
+	assert.equal(modern.halfLifeBoost, 3);
+});
+
+test('v1.1.0 reinforce 封顶：halfLifeBoost 不超过 halfLifeBoostMax - halfLifeDays', () => {
+	const config = { halfLifeDays: 7, halfLifeBoostMax: 30 };
+	const card = createCard({ content: '反复被用的卡', importance: 0.5 });
+	for (let i = 0; i < 50; i += 1) reinforce(card, config);
+	assert.equal(card.halfLifeBoost, 23); // 30 - 7：有效半衰期封顶 30 天，无永久豁免
+	assert.equal(card.importance, 0.5);   // importance 永不上涨（防通胀）
+	assert.ok(card.accessCount === 50);
+});
+
+test('v1.1.0 importance 回落：闲置超半衰期缓降、下限 initialImportance、pinned 豁免', async () => {
+	const { engine } = await makeEngine();
+	const card = seed(engine, '曾经很火如今闲置的样本记忆', Category.FACT, 1); // reinforce 时代顶到 1
+	const pinned = seed(engine, '用户显式记住的持久陈述', Category.FACT, 1, true);
+	age(engine, card, 10);
+	age(engine, pinned, 10);
+	const stats = await engine.maintenance();
+	assert.ok(stats.decayed >= 1);
+	assert.ok(engine.store.get(card.id).importance < 1);      // 回落了一步（0.05）
+	assert.equal(engine.store.get(pinned.id).importance, 1);  // pinned 不回落
+	// 多轮回落后收敛到下限不再动
+	for (let i = 0; i < 20; i += 1) await engine.maintenance();
+	assert.ok(engine.store.get(card.id).importance >= 0.7);   // 下限 initialImportance=0.7
 });
