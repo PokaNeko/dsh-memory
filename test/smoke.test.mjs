@@ -662,6 +662,100 @@ test('hot 预算观测是旁路：onStats 抛错不影响渲染结果', async ()
 	assert.equal(emptyText, '[长期记忆]（空）');
 });
 
+// ----------------------------------------------------------------------
+// v1.3.1：hot 渲染按调度分排序 + first-fit（治「高分卡被截」与「超长卡挡路」）
+// ----------------------------------------------------------------------
+test('v1.3.1 hot 渲染按调度分排序：新而轻的卡挤掉老而重的卡，被截的是最低分', async () => {
+	// 预算只够 1 张（每卡 10 字）：排序若还按重要度，注入的会是 0.9 那张老卡
+	const { engine } = await makeEngine({ hotBudgetChars: 10 });
+	const stale = seed(engine, 'AAAAAAAAAA', Category.FACT, 0.9);
+	stale.tier = Tier.HOT;
+	// freshness 以 lastAccessed 计龄（models.js#freshness），validFrom 只影响"人话机龄"
+	const old = Date.now() - 60 * 86400000;
+	stale.lastAccessed = old;
+	stale.validFrom = old;
+	const fresh = seed(engine, 'BBBBBBBBBB', Category.FACT, 0.6);
+	fresh.tier = Tier.HOT;
+
+	let stats = null;
+	const text = engine.tiers.renderHotBlock(engine.store.hot(), (s) => { stats = s; });
+	assert.match(text, /BBBBBBBBBB/, '新卡调度分更高，应优先注入');
+	assert.doesNotMatch(text, /- AAAAAAAAAA/, '老而重的卡调度分更低，应被截');
+	assert.equal(stats.injected, 1);
+	assert.equal(stats.dropped, 1);
+	// 被截的是最低分那张：它的分必须低于已注入的
+	assert.ok(stats.highestDroppedScore > 0, '被截卡的分应是正数');
+	assert.ok(stats.highestDroppedScore < 0.6, `被截分应低于注入卡的分（实际 ${stats.highestDroppedScore}）`);
+});
+
+test('v1.3.1 hot 渲染 first-fit：一张超长卡跳过，后面的短卡照样注入', async () => {
+	// 预算 25：A(10) 装得下 → B(40) 装不下跳过 → C(10) 仍应装进去
+	const { engine } = await makeEngine({ hotBudgetChars: 25 });
+	for (const [text, importance] of [['AAAAAAAAAA', 0.9], ['B'.repeat(40), 0.8], ['CCCCCCCCCC', 0.7]]) {
+		seed(engine, text, Category.FACT, importance).tier = Tier.HOT;
+	}
+	let stats = null;
+	const text = engine.tiers.renderHotBlock(engine.store.hot(), (s) => { stats = s; });
+	assert.match(text, /AAAAAAAAAA/);
+	assert.match(text, /CCCCCCCCCC/, '超长卡不该连带挡掉后面的短卡（旧实现 break 会全丢）');
+	assert.doesNotMatch(text, /B{40}/, '装不下的那张不渲染');
+	assert.equal(stats.candidates, 3);
+	assert.equal(stats.injected, 2);
+	assert.equal(stats.dropped, 1);
+	assert.equal(stats.oversize, 1, 'B 自己就超过整份预算 → 计入 oversize');
+	assert.equal(stats.used, 20);
+	// 恒等式：注入 + 被截 = 候选（统计口径不能漂）
+	assert.equal(stats.injected + stats.dropped, stats.candidates);
+	// 同一输入两次渲染逐字节一致（注入面露在外面，不能每次顺序都变）
+	assert.equal(engine.tiers.renderHotBlock(engine.store.hot()), text);
+});
+
+test('v1.3.1 hot 渲染：调度分相同的卡退回重要度、再退回入参顺序（稳定且可复现）', async () => {
+	const { engine } = await makeEngine({ hotBudgetChars: 20 });
+	// review N1：seed 各取一次 Date.now()，跨毫秒时三张卡的 lastAccessed 不同 → freshness 有差，
+	// 排序就不再是"同分"，断言会偶发红。这里显式钉死同一时刻。
+	const at = Date.now();
+	const cards = [];
+	for (const [text, importance] of [['AAAAAAAAAA', 0.8], ['BBBBBBBBBB', 0.8], ['CCCCCCCCCC', 0.8]]) {
+		const card = seed(engine, text, Category.FACT, importance);
+		card.lastAccessed = at;
+		card.tier = Tier.HOT;
+		cards.push(card);
+	}
+	const first = engine.tiers.renderHotBlock(engine.store.hot());
+	const second = engine.tiers.renderHotBlock(engine.store.hot());
+	assert.equal(first, second, '同分同重要度时顺序必须稳定');
+	assert.match(first, /AAAAAAAAAA/);
+	assert.match(first, /BBBBBBBBBB/);
+	assert.doesNotMatch(first, /CCCCCCCCCC/, '第 3 张超出预算');
+});
+
+test('v1.3.1 hot 渲染：脏卡算分抛错/算出 NaN 都回落 0，不拦渲染（review N6）', async () => {
+	const { engine } = await makeEngine({ hotBudgetChars: 100 });
+	const good = seed(engine, 'GOOD-CARD', Category.FACT, 0.7);
+	good.tier = Tier.HOT;
+	const angry = seed(engine, 'ANGRY-CARD', Category.FACT, 0.9);
+	angry.tier = Tier.HOT;
+	// 让 scheduleScore 内部（importance * fresh * hitFactor）抛错。
+	// 注意不能用 importance：store.hot() 自己按 importance 排序，会在渲染前就抛出去。
+	Object.defineProperty(angry, 'hitCount', {
+		get() {
+			throw new Error('hitCount 炸了');
+		}
+	});
+	const nanCard = seed(engine, 'NAN-CARD', Category.FACT, 0.5);
+	nanCard.tier = Tier.HOT;
+	nanCard.lastAccessed = Number.NaN; // freshness → NaN
+	let stats = null;
+	const text = engine.tiers.renderHotBlock(engine.store.hot(), (s) => { stats = s; });
+	assert.match(text, /GOOD-CARD/, '算分抛错不能把整块渲染带崩');
+	assert.match(text, /ANGRY-CARD/, '算分抛错的卡回落 0 分，但仍然渲染');
+	assert.match(text, /NAN-CARD/, 'NaN 分同样回落 0，顺序可复现');
+	assert.equal(stats.candidates, 3);
+	assert.equal(stats.injected, 3);
+	assert.equal(stats.injected + stats.dropped, stats.candidates);
+});
+
 test('auto 备份：copyFile 失败时一份旧备份都不删（先建后删的边界）', async () => {
 	// 直接用 store 指向一个不存在的 cards.json：copyFile 必抛 ENOENT
 	const dir = await mkdtemp(join(tmpdir(), 'dshbak-'));

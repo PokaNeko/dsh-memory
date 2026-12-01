@@ -181,7 +181,7 @@ ADD / UPDATE / DELETE / NONE；执行是纯代码，可审计、可回放。
 
 ```bash
 # 核心五套：先注册宿主包解析桩（不需要装 dsh / ollama），再跑对应套件
-node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 85 项：召回/写入/分层/GC/导出/工作区/IM/淘汰加速/备选轮换/增长点封顶/后端桥等核心机制（假向量 + 假 LLM）
+node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 89 项：召回/写入/分层/GC/导出/工作区/IM/淘汰加速/备选轮换/增长点封顶/hot 渲染排序/后端桥等核心机制（假向量 + 假 LLM）
 node --import ./test/apply-stub/register.mjs test/injection-surface.test.mjs  # 25 项：注入面净化守卫（{{ 打断 / 不可信边界 / 真源不被污染 / 接线）
 node --import ./test/apply-stub/register.mjs test/write-semantics.test.mjs    # 12 项：写入语义守卫（落盘判据 / 嵌入齐备 / 重试幂等 / 安全截断）
 node --import ./test/apply-stub/register.mjs test/write-boundary.test.mjs     # 17 项：写入面边界 + 查询面声明（含端到端提示词接线、$ 替换模式守卫与 imSelfNames 切换）
@@ -215,6 +215,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.3.1 | hot 块渲染修「高分卡被截」：装填顺序从 hot 成员的重要度序改成**调度分**（`importance × freshness × 命中系数`）降序，同分退回重要度与入参顺序；装填从「装不下就 break」改成 **first-fit**（超长卡只跳过它自己，不再连带挡掉后面的短卡）。观测新增 `oversize`（单张超预算的卡数）；单卡算分抛错/NaN 回落 0 不拦渲染。真库模拟（30 张 hot、正文 4,088 字符、预算 3,500）：注入 19 → 20，被截 11 → 10；预算抬到 4,100 则 0 截断。新增 4 项守卫测试 |
 | v1.3.0 | 无上限增长点封顶：`debug.log` 按 `debugLogMaxBytes`（默认 5 MB）轮转成 `debug.log.1`（只留一份旧日志，每 200 次追加抽样检查，`lib/debuglog.js`）；`data/backup` 的 `auto-*` 备份按 `backupKeep`（默认 5）保留，**手动备份永不自动删**（`lib/store.js` 里 `auto-` 前缀是硬边界）；新增 hot 预算观测日志（步骤 5，只观测不改行为）：每轮渲染记「候选 / 注入 / 截断 / 被截最高调度分 / 用量」。新增 12 项守卫测试（轮转 5 + 备份保留 3 + 观测 3 + copyFile 失败不删 1） |
 | v1.2.0 | dsh 路由备选轮换：`dshFallbackModels` 配置（静态条目 / `{"provider":"auto"}` 动态展开当前可用云端模型）——主模型失败（no adapter / 连不上 / 超时）按序轮换、首个成功即停，外部主动取消不轮换；主路由未配时跳过主模型走备选（忘换模型的兜底）。`parseFallbackModels` 宽松解析（坏条目跳过、坏 JSON 不伤主路由），切换过程走 debug 日志。 |
 | v1.1.1 | 校验误报修复：expire / tenure / 合并三处维护路径软删卡时未登记 `touched`，合法改动被 dream 校验判"计划外"整批回滚（生产实证：11-28 至 12-01 间同一张卡反复回滚）。修复：改动入 store 即登记 touched（`lib/gc.js` + `lib/maintenance.js`），补 3 项回归测试；核心五套 144 项全绿。 |
