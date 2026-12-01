@@ -79,6 +79,7 @@ git clone https://github.com/PokaNeko/dsh-memory.git
 | `chatModel` | `qwen3:4b` | 提取/决策用的对话模型（local 路由） |
 | `embedModel` | `bge-m3` | 嵌入模型，**固定本地** |
 | `chatRoute` | `local` | `local` / `openai`（任意兼容端点）/ `dsh`（借宿主「设置 → 模型」里的云端账号） |
+| `dshFallbackModels` | `[]` | dsh 路由备选模型（v1.2.0，**仅 `chatRoute=dsh` 生效**）：主模型失败时按序轮换、首个成功即停。条目 `{"provider":"路由名","model":"模型id"}` 静态指定，或 `{"provider":"auto"}` 动态展开为当前可用云端模型（逐 provider 容错，坏 provider 只跳过自己）。整条链有总时长预算 = 2 × 单次调用超时（插件内单次 180 s，即最坏 360 s），用尽即报错（文案带未尝试的候选数），不会无限轮换。例：`[{"provider":"auto"}]` |
 | `localRuntimes` | `[]` | 本地 OpenAI 兼容运行时目录（JSON），供模型下拉列表用；`apiKey` 字段可选 |
 | `recallTopK` | `3` | 单轮注入条数上限 |
 | `recallMinRelevance` | `0.35` | 余弦放行线 |
@@ -212,6 +213,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.2.0 | dsh 路由备选轮换：`dshFallbackModels` 配置（静态条目 / `{"provider":"auto"}` 动态展开当前可用云端模型）——主模型失败（no adapter / 连不上 / 超时）按序轮换、首个成功即停，外部主动取消不轮换；主路由未配时跳过主模型走备选（忘换模型的兜底）。`parseFallbackModels` 宽松解析（坏条目跳过、坏 JSON 不伤主路由），切换过程走 debug 日志。 |
 | v1.1.1 | 校验误报修复：expire / tenure / 合并三处维护路径软删卡时未登记 `touched`，合法改动被 dream 校验判"计划外"整批回滚（生产实证：11-28 至 12-01 间同一张卡反复回滚）。修复：改动入 store 即登记 touched（`lib/gc.js` + `lib/maintenance.js`），补 3 项回归测试；核心五套 144 项全绿。 |
 | v1.1.0 | 淘汰加速（MemOS + MemoryBank 对照）：**commitment 一视同仁**——不再按类别豁免半衰期，`commitmentHalfLifeDays` 废弃，提取提示词收紧 commitment 仅限"助手尚未完成的承诺/待办"（用户决定/批准一律 fact）；**hot 任期制**（MemOS）——成员闲置超 `hotTenureDays` 让出席位，闲置老卡不得直升 hot，防"出局后下轮又高分直升"的震荡；**任期复核**——`hotTenureReview` 开启时维护期 LLM 对到期卡三选一 keep/demote/archive，受脏度门控；**S+1 命中延寿**（MemoryBank）——reinforce 不再涨 importance，改 `halfLifeBoost +1` 封顶 `halfLifeBoostMax`，`reinforceDelta` 废弃；**importance 回落**——闲置超一个半衰期的卡每轮降 `importanceDecay`，下限 `initialImportance`（旧卡回填 min(当前, 0.7)）。`smoke` 49→58 项、`injection-surface` 24→25 项，全量 148 项 |
 | v1.0.0 | dream 组（qwen-code 借鉴，十件）：写入面密钥扫描（11 条凭据特征，命中整条拒写）；写入预算（单卡 1200 字超限打回重压缩、仍超安全截断；召回块 2000 字按名次裁）；新鲜度人话注入（"N天前" + 时点告诫，只改注入副本）；提取词表对齐库内高频词；dream 离线整理（批量 dedupe/split 清单协议：LLM 只提案、运行时校验违规整单作废、先归档后生效、`/memory merge [--apply]`）；快照事后校验（按库实际状态 diff，计划外改动整批回滚）；执行预算（≤2 次提案调用 + 90s 超时）；脏度门控（无新写入维护期跳过 LLM 步）；提取 noop 节奏（默认关）。新增 `lib/dream.js` 与 27 项守卫测试；补全 v0.6.1 `imSelfNames`（实现 `setSelfNames`：群聊身份段 / 决策人称换算 / 别名归一随配置切换，缺省保持 PokaNeko——修复仓库 index.js 自 v0.6.1 起的悬空导入）；移除实机临时诊断包装；测试入口统一 `register.mjs` 桩注册 |

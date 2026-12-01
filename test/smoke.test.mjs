@@ -15,7 +15,7 @@ import { autoExportMemory, exportStore } from '../lib/exporter.js';
 import { expireStaleFacts, purgeStale } from '../lib/gc.js';
 import { sameFactNormalized } from '../lib/ingest.js';
 import { classifySession, IM_SENDER_RE, isUsefulLine, senderIdsOf } from '../lib/im.js';
-import { extractJson, makeDshChatFn, stripThink } from '../lib/llm.js';
+import { extractJson, makeDshChatFn, parseFallbackModels, stripThink } from '../lib/llm.js';
 import { Category, createCard, decayImportance, reinforce, Status, Tier } from '../lib/models.js';
 import { bigramsOf } from '../lib/store.js';
 import { collectModelCatalog, parseRuntimeList, stripV1 } from '../lib/model-catalog.js';
@@ -740,6 +740,196 @@ test('makeDshChatFn：请求带 provider/model/signal，消息转 user 线格式
 	assert.equal(seen.messages[0].content[0].type, 'text');
 	assert.equal(seen.messages[0].content[0].text, '提取事实');
 	assert.ok(seen.signal); // 超时保护在场
+});
+
+test('v1.2.0 parseFallbackModels：空/缺省/空数组都返回空列表', () => {
+	assert.deepEqual(parseFallbackModels(''), { list: [], warnings: [] });
+	assert.deepEqual(parseFallbackModels(undefined), { list: [], warnings: [] });
+	assert.deepEqual(parseFallbackModels('[]'), { list: [], warnings: [] });
+});
+
+test('v1.2.0 parseFallbackModels：静态与 auto 条目解析', () => {
+	const { list, warnings } = parseFallbackModels('[{"provider":"deepseek-account","model":"deepseek-flash"},{"provider":"auto"}]');
+	assert.equal(warnings.length, 0);
+	assert.deepEqual(list, [
+		{ provider: 'deepseek-account', model: 'deepseek-flash', auto: false },
+		{ provider: 'auto', model: null, auto: true }
+	]);
+});
+
+test('v1.2.0 parseFallbackModels：坏 JSON 与坏条目不抛，进 warnings', () => {
+	const bad = parseFallbackModels('{不是数组');
+	assert.deepEqual(bad.list, []);
+	assert.ok(bad.warnings.length > 0, '坏 JSON 必须给警告');
+	const items = parseFallbackModels('[{"provider":"","model":"m"},{"provider":"p","model":""},{"provider":"p2","model":"m2"}]');
+	assert.equal(items.list.length, 1, '缺 provider / 缺 model 的条目跳过');
+	assert.equal(items.list[0].provider, 'p2');
+	assert.ok(items.warnings.length >= 2);
+	// auto 条目上的 model 不静默丢：条目保留，但给警告
+	const autoWithModel = parseFallbackModels('[{"provider":"auto","model":"gpt-4"}]');
+	assert.deepEqual(autoWithModel.list, [{ provider: 'auto', model: null, auto: true }]);
+	assert.ok(autoWithModel.warnings.some((w) => w.includes('auto')), 'auto 条目的 model 必须提示被忽略');
+	// 缺 provider 的警告不得 dump 条目原文（可能含手写 apiKey）
+	const secretish = parseFallbackModels('[{"apiKey":"sk-should-not-leak","model":"m"}]');
+	assert.ok(secretish.warnings.every((w) => !w.includes('sk-should-not-leak')), '警告不能带出原文片段');
+});
+
+// ----------------------------------------------------------------------
+// v1.2.0 dsh 路由备选轮换（审查要求：轮换主流程必须有测试）
+// ----------------------------------------------------------------------
+/**
+ * 造一个假 llm 服务：按 "provider/model" 决定该候选的行为，并记录调用顺序。
+ * behavior: 'ok'（默认）/ 'throw'（连接失败）/ 'error-reason'（finish reason=error）/ 'hang'（等 abort）
+ */
+function makeRotatingLlm(behaviors = {}, { providers = [], models = {} } = {}) {
+	const calls = [];
+	const llm = {
+		calls,
+		async *stream(request) {
+			const key = `${request.provider}/${request.model}`;
+			calls.push(key);
+			const behavior = behaviors[key] ?? 'ok';
+			if (behavior === 'throw') throw new Error(`${key} 连接失败`);
+			if (behavior === 'error-reason') {
+				yield { type: 'finish', reason: { kind: 'error', failure: { message: `${key} no adapter` } } };
+				return;
+			}
+			if (behavior === 'hang') {
+				await new Promise((resolve, reject) => {
+					if (request.signal?.aborted) {
+						reject(new Error('aborted'));
+						return;
+					}
+					request.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+				});
+				return;
+			}
+			yield { type: 'text-delta', text: `reply-${key}` };
+			yield { type: 'finish', reason: { kind: 'stop' } };
+		},
+		listProviders: () => providers,
+		listModels: async (id) => {
+			const entry = models[id];
+			if (entry instanceof Error) throw entry;
+			return entry ?? [];
+		}
+	};
+	return llm;
+}
+
+test('v1.2.0 轮换：主模型失败按序换备选，首个成功即停', async () => {
+	const llm = makeRotatingLlm({ 'main/m1': 'throw', 'alt/a1': 'ok', 'alt/a2': 'ok' });
+	const lines = [];
+	const chat = makeDshChatFn(
+		() => llm,
+		() => ({
+			provider: 'main',
+			model: 'm1',
+			timeoutMs: 5000,
+			fallbacks: [{ provider: 'alt', model: 'a1' }, { provider: 'alt', model: 'a2' }]
+		}),
+		(line) => lines.push(line)
+	);
+	assert.equal(await chat([{ role: 'user', content: 'hi' }]), 'reply-alt/a1');
+	assert.deepEqual(llm.calls, ['main/m1', 'alt/a1'], 'a2 不该被调用');
+	assert.ok(lines.some((l) => l.includes('备选生效')), '切换必须留日志');
+});
+
+test('v1.2.0 轮换：同一组合不重复试（主模型也写在备选里/备选自重复）', async () => {
+	const llm = makeRotatingLlm({ 'main/m1': 'error-reason', 'alt/a1': 'ok' });
+	const chat = makeDshChatFn(() => llm, () => ({
+		provider: 'main',
+		model: 'm1',
+		timeoutMs: 5000,
+		fallbacks: [
+			{ provider: 'main', model: 'm1' },   // 与主模型重复
+			{ provider: 'alt', model: 'a1' },
+			{ provider: 'alt', model: 'a1' }     // 备选自重复
+		]
+	}));
+	assert.equal(await chat([{ role: 'user', content: 'hi' }]), 'reply-alt/a1');
+	assert.deepEqual(llm.calls, ['main/m1', 'alt/a1']);
+});
+
+test('v1.2.0 轮换：主模型未配置时跳过主模型直接走备选并留日志', async () => {
+	const llm = makeRotatingLlm({ 'alt/a1': 'ok' });
+	const lines = [];
+	const chat = makeDshChatFn(
+		() => llm,
+		() => ({ provider: '', model: '', timeoutMs: 5000, fallbacks: [{ provider: 'alt', model: 'a1' }] }),
+		(line) => lines.push(line)
+	);
+	assert.equal(await chat([{ role: 'user', content: 'hi' }]), 'reply-alt/a1');
+	assert.deepEqual(llm.calls, ['alt/a1']);
+	assert.ok(lines.some((l) => l.includes('主模型未配置')), '兜底路径必须留痕');
+});
+
+test('v1.2.0 轮换：外部主动取消不轮换，原样抛', async () => {
+	const llm = makeRotatingLlm({ 'main/m1': 'hang', 'alt/a1': 'ok' });
+	const chat = makeDshChatFn(() => llm, () => ({
+		provider: 'main',
+		model: 'm1',
+		timeoutMs: 5000,
+		fallbacks: [{ provider: 'alt', model: 'a1' }]
+	}));
+	const controller = new AbortController();
+	controller.abort();
+	await assert.rejects(() => chat([{ role: 'user', content: 'hi' }], { signal: controller.signal }));
+	assert.deepEqual(llm.calls, ['main/m1'], '外部取消后不该试备选');
+});
+
+test('v1.2.0 轮换：auto 展开跳过已试组合，且单 provider 抛错不阻塞其余 provider', async () => {
+	const llm = makeRotatingLlm(
+		{ 'main/m1': 'throw', 'p2/y': 'ok' },
+		{
+			providers: [{ id: 'p1' }, { id: 'p2' }, { id: 'main' }],
+			models: { p1: new Error('未登录'), p2: [{ id: 'y' }], main: [{ id: 'm1' }] }
+		}
+	);
+	const lines = [];
+	const chat = makeDshChatFn(
+		() => llm,
+		() => ({ provider: 'main', model: 'm1', timeoutMs: 5000, fallbacks: parseFallbackModels('[{"provider":"auto"}]').list }),
+		(line) => lines.push(line)
+	);
+	assert.equal(await chat([{ role: 'user', content: 'hi' }]), 'reply-p2/y');
+	assert.deepEqual(llm.calls, ['main/m1', 'p2/y'], 'p1 坏掉不能连坐，main/m1 已试过不再试');
+	assert.ok(lines.some((l) => l.includes('p1')), '坏 provider 必须留日志');
+});
+
+test('v1.2.0 轮换：全失败文案带已试数量；auto 零候选给可诊断文案；超出总预算即停', async () => {
+	// ① 全静态失败
+	const allFail = makeRotatingLlm({ 'main/m1': 'throw', 'alt/a1': 'throw' });
+	const chatAll = makeDshChatFn(() => allFail, () => ({
+		provider: 'main',
+		model: 'm1',
+		timeoutMs: 5000,
+		fallbacks: [{ provider: 'alt', model: 'a1' }]
+	}));
+	await assert.rejects(() => chatAll([{ role: 'user', content: 'x' }]), /已试 2 个/);
+
+	// ② 主模型未配 + auto 一个候选都拉不到 → 可诊断文案（不是「已试 0 个：未知错误」）
+	const noCatalog = makeRotatingLlm({}, { providers: [] });
+	const chatEmpty = makeDshChatFn(() => noCatalog, () => ({
+		provider: '',
+		model: '',
+		timeoutMs: 5000,
+		fallbacks: parseFallbackModels('[{"provider":"auto"}]').list
+	}));
+	await assert.rejects(() => chatEmpty([{ role: 'user', content: 'x' }]), /无可尝试的候选/);
+
+	// ③ 四个候选全挂起：总预算 2×timeout 用尽即抛，不会 N×timeout 无限等
+	const hanging = makeRotatingLlm({ 'a/1': 'hang', 'a/2': 'hang', 'a/3': 'hang', 'a/4': 'hang' });
+	const chatBudget = makeDshChatFn(() => hanging, () => ({
+		provider: 'a',
+		model: '1',
+		timeoutMs: 40,
+		fallbacks: [{ provider: 'a', model: '2' }, { provider: 'a', model: '3' }, { provider: 'a', model: '4' }]
+	}));
+	await assert.rejects(() => chatBudget([{ role: 'user', content: 'x' }]), /总预算/);
+	// 预算 = 2 × 40ms：两次尝试各吃满 40ms 就该停手，第 3/4 个候选不再发起
+	// （把 budgetMs 改成 1× 或去掉预算都该让这条变红）
+	assert.equal(hanging.calls.length, 2, '预算用尽后不该再发起注定失败的尝试');
 });
 
 test('导出：md 按 scope/tier 分节、json 同构可回读', async () => {

@@ -1,8 +1,8 @@
 {
   "name": "dsh-memory",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
-  "description": "长期记忆插件：mem0 式事件化写入 + NAMS 式权重闭环 + Letta 式限额热层 + 工作区分离（v0.6.0）+ 注入面加固（v0.7.0）+ 写入语义校验（v0.8.0）+ 写入面/查询面不可信边界（v0.9.0）+ dream 离线整理/密钥闸/脏度门控（v1.0.0）+ 淘汰加速：MemOS 任期制/MemoryBank S+1 延寿/agent 任期复核（v1.1.0）+ 校验误报修复（v1.1.1），local（TS 一体化）/ python（HTTP 桥）双后端可切换",
+  "description": "长期记忆插件：mem0 式事件化写入 + NAMS 式权重闭环 + Letta 式限额热层 + 工作区分离（v0.6.0）+ 注入面加固（v0.7.0）+ 写入语义校验（v0.8.0）+ 写入面/查询面不可信边界（v0.9.0）+ dream 离线整理/密钥闸/脏度门控（v1.0.0）+ 淘汰加速：MemOS 任期制/MemoryBank S+1 延寿/agent 任期复核（v1.1.0）+ 校验误报修复（v1.1.1）+ dsh 路由备选模型轮换（v1.2.0），local（TS 一体化）/ python（HTTP 桥）双后端可切换",
   "type": "module",
   "main": "./index.js",
   "exports": {

@@ -32,7 +32,7 @@ import { autoExportMemory, exportStore } from './lib/exporter.js';
 import { classifySession, isUsefulLine, senderIdsOf } from './lib/im.js';
 // dream-C2：提取 noop 节奏的跳过判定（纯函数，见 lib/ingest.js）
 import { setSelfNames, shouldSkipExtract } from './lib/ingest.js';
-import { makeChatFn, makeDshChatFn, makeEmbedFn, probeOllama } from './lib/llm.js';
+import { makeChatFn, makeDshChatFn, makeEmbedFn, parseFallbackModels, probeOllama } from './lib/llm.js';
 import { collectModelCatalog, parseRuntimeList } from './lib/model-catalog.js';
 // A1/A3（qwen-code 借鉴）：年龄人话渲染 + 召回块预算（纯函数，见 lib/models.js）
 import { ageDays, ageText, LIMITS, stalenessCaveat } from './lib/models.js';
@@ -64,6 +64,7 @@ export const Config = z.object({
 	modelList: z.string().default('[]').volatile().description('精选模型列表（JSON 数组，v0.4.3「设置 → 记忆」管理：请求可用模型后勾选添加；主下拉只显示这里）：[{"source":"dsh:zai-coding-cn","model":"glm-5.3-flash"}]'),
 	dshProvider: z.string().default('').volatile().description('dsh 路由的 provider 路由名，填「设置 → 模型」里配置的路由（如 zai-coding-cn、qwen-token-plan-cn）'),
 	dshModel: z.string().default('').volatile().description('dsh 路由的模型 id（如 glm-5.3-flash、deepseek-flash）；flash 级即可，写入每次 2 次调用，按量计费很便宜'),
+	dshFallbackModels: z.string().default('[]').volatile().description('dsh 路由备选模型列表（v1.2.0，JSON 数组）：主模型失败时按序轮换，首个成功即停。条目 {"provider":"路由名","model":"模型id"} 静态指定，或 {"provider":"auto"} 动态展开为「当前可用模型」（设置→模型里已激活的云端目录）。示例：[{"provider":"deepseek-account","model":"deepseek-flash"},{"provider":"auto"}]'),
 	dataDir: z.string().default('').volatile().description('数据目录；留空=插件目录/data'),
 	ollamaAutoStart: z.boolean().default(true).volatile().description('dsh 启动时自动拉起本地 ollama 服务（已在运行则不接管）；dsh 退出时停掉自己拉起的'),
 	ollamaExe: z.string().default('').volatile().description('ollama 可执行文件路径；留空=自动探测 %LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe'),
@@ -239,6 +240,7 @@ export function apply(ctx, config) {
 		modelList: '[]',
 		dshProvider: '',
 		dshModel: '',
+		dshFallbackModels: '[]',
 		exportFormat: 'md'
 	};
 	/** 引擎固定参数（不暴露为配置）。v0.4.8：召回三权重移入 Config（上面 SCALAR_DEFAULTS）。v1.1.0：maxImportance 随 reinforce 改造移除（importance 不再封顶上涨）。 */
@@ -299,13 +301,29 @@ export function apply(ctx, config) {
 		timeoutMs: 180000
 	});
 	// v0.4 云端路由：借「设置 → 模型」的 provider，key/计费归 DSH 管；embed 永远本地 bge
+	// 解析警告按「配置原文」去重：改一次配置就重新警告一次（同一坏值不刷屏）——
+	// 这是事件不是状态，永久闩锁会让"改好再改坏"再也没提示。
+	let warnedFallbackRaw = null;
 	const dshChat = makeDshChatFn(
 		() => ctx.llm,
-		() => ({
-			provider: readTrimmedString(config.dshProvider),
-			model: readTrimmedString(config.dshModel),
-			timeoutMs: 180000
-		})
+		() => {
+			// v1.2.0：备选列表每次现读（volatile）；宽松解析，坏配置只丢备选不伤主路由
+			const rawFallbacks = readTrimmedString(config.dshFallbackModels);
+			const parsed = parseFallbackModels(rawFallbacks);
+			if (parsed.warnings.length === 0) {
+				warnedFallbackRaw = null; // 改回合法值就复位：坏值A → 好 → 坏值A 仍要重新警告
+			} else if (rawFallbacks !== warnedFallbackRaw) {
+				warnedFallbackRaw = rawFallbacks;
+				for (const w of parsed.warnings) void debugLog(`dshFallbackModels：${w}`);
+			}
+			return {
+				provider: readTrimmedString(config.dshProvider),
+				model: readTrimmedString(config.dshModel),
+				fallbacks: parsed.list,
+				timeoutMs: 180000
+			};
+		},
+		(line) => void debugLog(line)
 	);
 	const chat = (messages, options) => (chatRoute() === 'dsh' ? dshChat(messages, options) : localChat(messages, options));
 	const embed = makeEmbedFn({
