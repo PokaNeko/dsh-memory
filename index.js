@@ -28,6 +28,8 @@ import {
 	requireApi
 } from '../dsh-api-stable/lib/index.js';
 import { createBackend } from './lib/backend.js';
+// 拆分批 1：配置默认值表与路由白名单抽到 lib/config.js（纯数据 + 纯函数，可单测）
+import { fixedConfig, pickChatRoute, SCALAR_DEFAULTS, STRING_DEFAULTS } from './lib/config.js';
 // v1.3.0：debug.log 大小轮转（一次 append 一次 stat 太贵，抽样检查，见 lib/debuglog.js）
 import { createDebugAppender } from './lib/debuglog.js';
 import { autoExportMemory, exportStore } from './lib/exporter.js';
@@ -193,70 +195,13 @@ export function apply(ctx, config) {
 	};
 
 	/**
-	 * 配置声明式映射（v0.2.5 清债）：加字段只改 Config schema + 下面各一行。
-	 * 旧写法同一个默认值要抄三处（schema/liveConfig/syncConfig），25 个字段纯手搓重复。
+	 * 配置默认值表已抽到 lib/config.js（拆分批 1）：默认值与路由白名单这类
+	 * 「纯数据 + 纯函数」在入口里没法测（入口依赖宿主注入），搬出去才能被 smoke 锁住。
+	 * 加字段的规矩：lib/config.js 两张表各加一行 + Config schema 加字段，syncConfig 自动遍历。
 	 */
-	const SCALAR_DEFAULTS = {
-		hotBudgetChars: 2000,
-		hotMaxCards: 15,
-		halfLifeDays: 7,
-		hotTenureDays: 7,
-		hotTenureReview: true,
-		promoteScore: 0.55,
-		demoteScore: 0.12,
-		halfLifeBoostMax: 30,
-		importanceDecay: 0.05,
-		pinnedImportance: 0.8,
-		noneAddThreshold: 0.5,
-		reinforceMinRelevance: 0.5,
-		wRelevance: 0.5,
-		wImportance: 0.3,
-		wFreshness: 0.2,
-		bm25Fusion: true,
-		bm25MinRelevance: 0.3,
-		scopeIsolation: true,
-		wsIsolation: true,
-		autoMerge: true,
-		autoExpire: true,
-		gcSupersededDays: 14,
-		gcColdDays: 30,
-		backupKeep: 5,
-		retryQueue: true,
-		pythonAutoStart: false,
-		// dream 组（qwen-code 借鉴施工清单）
-		freshnessCaveat: true,
-		secretScan: true,
-		writeBudget: true,
-		vocabulary: true,
-		dreamManifest: true,
-		dreamDryRun: true,
-		dirtyGate: true,
-		dirtyThreshold: 20,
-		noopSkip: false,
-		debugLogMaxBytes: 5 * 1024 * 1024
-	};
-	const STRING_DEFAULTS = {
-		backend: 'local',
-		pythonUrl: 'http://127.0.0.1:8765',
-		pythonExe: 'python',
-		pythonScript: '',
-		chatRoute: 'local',
-		openaiBaseUrl: '',
-		localRuntimes: '[]',
-		modelList: '[]',
-		dshProvider: '',
-		dshModel: '',
-		dshFallbackModels: '[]',
-		exportFormat: 'md'
-	};
-	/** 引擎固定参数（不暴露为配置）。v0.4.8：召回三权重移入 Config（上面 SCALAR_DEFAULTS）。v1.1.0：maxImportance 随 reinforce 改造移除（importance 不再封顶上涨）。 */
-	const FIXED_CONFIG = {
-		dataDir,
-		pythonTimeoutMs: 180000
-	};
 
 	let backend = null; // 先声明，syncConfig 在 createBackend 之前也会被调用
-	const liveConfig = { ...FIXED_CONFIG, ...SCALAR_DEFAULTS, ...STRING_DEFAULTS };
+	const liveConfig = { ...fixedConfig(dataDir), ...SCALAR_DEFAULTS, ...STRING_DEFAULTS };
 
 	/** 把插件 Config 现读值同步进 liveConfig（volatile 即时生效）。 */
 	const syncConfig = () => {
@@ -271,10 +216,8 @@ export function apply(ctx, config) {
 		if (backend?.engine) Object.assign(backend.engine.config, liveConfig);
 	};
 
-	const chatRoute = () => {
-		const route = readTrimmedString(config.chatRoute);
-		return route === 'dsh' || route === 'openai' ? route : 'local';
-	};
+	// 白名单与回落规则在 lib/config.js（纯函数，有单测）：只认 local / openai / dsh
+	const chatRoute = () => pickChatRoute(readTrimmedString(config.chatRoute));
 	// 本地 chat：local 档走 ollama 原生（num_ctx 每请求带）；openai 档走 OpenAI 兼容
 	// 端点（llama.cpp/LM Studio/vLLM——llm.js 的 numCtx=0 分支），baseUrl 换到 openaiBaseUrl
 	const localChat = makeChatFn({

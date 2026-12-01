@@ -181,7 +181,7 @@ ADD / UPDATE / DELETE / NONE；执行是纯代码，可审计、可回放。
 
 ```bash
 # 核心五套：先注册宿主包解析桩（不需要装 dsh / ollama），再跑对应套件
-node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 58 项：召回/写入/分层/GC/导出/工作区/IM/淘汰加速等核心机制（假向量 + 假 LLM）
+node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 79 项：召回/写入/分层/GC/导出/工作区/IM/淘汰加速/备选轮换/增长点封顶/后端桥等核心机制（假向量 + 假 LLM）
 node --import ./test/apply-stub/register.mjs test/injection-surface.test.mjs  # 25 项：注入面净化守卫（{{ 打断 / 不可信边界 / 真源不被污染 / 接线）
 node --import ./test/apply-stub/register.mjs test/write-semantics.test.mjs    # 12 项：写入语义守卫（落盘判据 / 嵌入齐备 / 重试幂等 / 安全截断）
 node --import ./test/apply-stub/register.mjs test/write-boundary.test.mjs     # 17 项：写入面边界 + 查询面声明（含端到端提示词接线、$ 替换模式守卫与 imSelfNames 切换）

@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fixedConfig, pickChatRoute, SCALAR_DEFAULTS, STRING_DEFAULTS } from '../lib/config.js';
 import { createDebugAppender, DEFAULT_DEBUG_LOG_MAX_BYTES, normalizeMaxBytes, rotateIfTooLarge } from '../lib/debuglog.js';
 import { applyLegacyWsMap, MemoryEngine } from '../lib/engine.js';
 import { autoExportMemory, exportStore } from '../lib/exporter.js';
@@ -1542,4 +1543,48 @@ test('v1.1.0 importance 回落：闲置超半衰期缓降、下限 initialImport
 	// 多轮回落后收敛到下限不再动
 	for (let i = 0; i < 20; i += 1) await engine.maintenance();
 	assert.ok(engine.store.get(card.id).importance >= 0.7);   // 下限 initialImportance=0.7
+});
+
+// ----------------------------------------------------------------------
+// apply() 拆分批 1：配置层抽到 lib/config.js
+// ----------------------------------------------------------------------
+test('config 默认值表：关键字段与文档一致，两张表不重键', () => {
+	// 抽查几个「文档里承诺过默认值」的字段，防止搬表时手抖改值
+	assert.equal(SCALAR_DEFAULTS.backupKeep, 5);
+	assert.equal(SCALAR_DEFAULTS.debugLogMaxBytes, 5 * 1024 * 1024);
+	assert.equal(SCALAR_DEFAULTS.dirtyThreshold, 20);
+	assert.equal(SCALAR_DEFAULTS.hotBudgetChars, 2000);
+	assert.equal(STRING_DEFAULTS.chatRoute, 'local');
+	assert.equal(STRING_DEFAULTS.localRuntimes, '[]');
+	assert.equal(STRING_DEFAULTS.dshFallbackModels, '[]');
+	assert.equal(STRING_DEFAULTS.exportFormat, 'md');
+	// 表不能空也不能被整段搬丢：搬表最容易的事故是「整个键消失」，抽查抓不住
+	assert.ok(Object.keys(SCALAR_DEFAULTS).length >= 30, '标量表键数异常（搬丢了？）');
+	assert.ok(Object.keys(STRING_DEFAULTS).length >= 10, '字符串表键数异常（搬丢了？）');
+	// 同一字段同时出现在两张表里会让 syncConfig 的覆盖顺序决定行为——禁止
+	// 用 Object.hasOwn：`in` 会命中原型链（toString 之类）
+	const overlap = Object.keys(SCALAR_DEFAULTS).filter((key) => Object.hasOwn(STRING_DEFAULTS, key));
+	assert.deepEqual(overlap, [], '标量表与字符串表不能有重键');
+	// 固定参数不暴露为配置
+	assert.deepEqual(fixedConfig('D:/mem'), { dataDir: 'D:/mem', pythonTimeoutMs: 180000 });
+});
+
+test('pickChatRoute：只认白名单（含空白与大小写），返回值恒在域内', () => {
+	const cases = [
+		['dsh', 'dsh'],
+		[' openai ', 'openai'],
+		['   ', 'local'],   // 纯空白：trim 后为空串，是「二次 trim 幂等」的等价前提
+		['local', 'local'],
+		['cloud', 'local'],
+		['DSH', 'local'],   // 大小写不宽容：配错就是配错
+		['', 'local'],
+		[undefined, 'local'],
+		[null, 'local']
+	];
+	for (const [input, expected] of cases) {
+		const route = pickChatRoute(input);
+		assert.equal(route, expected, `pickChatRoute(${JSON.stringify(input)})`);
+		// 返回值域必须是三档之一——闭包里所有比较点都靠它
+		assert.ok(['local', 'openai', 'dsh'].includes(route));
+	}
 });
