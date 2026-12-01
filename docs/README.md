@@ -18,20 +18,20 @@
 
 | 项 | 读数 | 测法 |
 |---|---|---|
-| 版本 | 发布仓 `1.1.1`（v1.0.0 = dream 离线整理，v1.1.0 = 淘汰加速，v1.1.1 = 校验误报修复）；运行副本 `1.2.0`，含未回推的 `dshFallbackModels` 备选轮换（回推规划见 workspace `dsh-memory-施工计划-一二档.md` CL-2） | 各自 `package.json` |
-| 代码量 | `index.js` 65,229 B（1,235 行）／ `client.js` 37,459 B（751 行）／ `lib/` 16 个模块合计 3,517 行 | `Get-ChildItem` + 行数统计 |
-| 测试 | 核心五套 **144 项全绿**：smoke 58 / injection-surface 25 / write-semantics 12 / write-boundary 17 / dream 32；另 client-smoke 9 项（需 React 环境）。核心五套**不经过入口 `index.js`**（不经 `../dsh-api-stable` 导入；`register.mjs` 桩加载器只换 `schemastery` 与 `dsh-llm/message` 两个宿主包），**公开仓根目录即可直接跑**；只有 `test/apply-stub/run.mjs`（apply 链路，走真实入口）需要同级 `dsh-api-stable` 与宿主 `node_modules` 在位 | `node --import ./test/apply-stub/register.mjs test/<套名>.test.mjs`（**直接跑文件**；`node --test` 在受限沙箱里 spawn 会 EPERM） |
-| 卡片数 | 739 张 | `data/cards.json` → `cards.length` |
-| 增速 | 约 **18 张/天**（40 天 739 张） | 按 `createdAt` 分组 |
-| cards.json | **16.00 MiB**（16,779,154 B） | 文件字节数 |
-| 卡片正文合计 | **72,038 字符**（约 70 KB） | `Σ content.length` |
+| 版本 | 发布仓 `1.3.0`（v1.0.0 = dream 离线整理，v1.1.0 = 淘汰加速，v1.1.1 = 校验误报修复，v1.2.0 = dsh 路由备选模型轮换，v1.3.0 = 无上限增长点封顶）；运行副本同为 `1.3.0` | 各自 `package.json` |
+| 代码量 | `index.js` 66,466 B（1,202 行）／ `client.js` 37,459 B（751 行）／ `lib/` 18 个模块合计 3,931 行 | `Get-ChildItem` + 行数统计 |
+| 测试 | 核心五套 **171 项全绿**：smoke 85 / injection-surface 25 / write-semantics 12 / write-boundary 17 / dream 32；另 client-smoke 9 项（需 React 环境）。核心五套**不经过入口 `index.js`**（不经 `../dsh-api-stable` 导入；`register.mjs` 桩加载器只换 `schemastery` 与 `dsh-llm/message` 两个宿主包），**公开仓根目录即可直接跑**；只有 `test/apply-stub/run.mjs`（apply 链路，走真实入口）需要同级 `dsh-api-stable` 与宿主 `node_modules` 在位 | `node --import ./test/apply-stub/register.mjs test/<套名>.test.mjs`（**直接跑文件**；`node --test` 在受限沙箱里 spawn 会 EPERM） |
+| 卡片数 | 741 张 | `data/cards.json` → `cards.length` |
+| 增速 | 约 **18 张/天**（41 天 741 张） | 按 `createdAt` 分组 |
+| cards.json | **16.05 MiB**（16,825,323 B） | 文件字节数 |
+| 卡片正文合计 | **72,639 字符**（UTF-8 163,452 B ≈ 160 KiB） | `Σ content.length` / `Σ Buffer.byteLength(content)` |
 | 单卡 embedding | 1024 维，存于卡片内 | `cards[0].embedding.length` |
-| 文件体积构成 | **约 99.0% 是 embedding** | 16,779,154 B vs 162,410 B（UTF-8 正文） |
-| `data/` 总量 | 105.9 MiB，其中 `backup/` 约 86.5 MiB | 目录递归求和 |
+| 文件体积构成 | **约 99.0% 是 embedding**（正文只占 0.97%：163,452 B ÷ 16,825,323 B） | 文件字节数 vs `Σ Buffer.byteLength(content)` |
+| `data/` 总量 | **106.1 MiB**，其中 `backup/` 86.5 MiB（5 份 `auto-*` 74.6 MiB + 11 份手动 11.9 MiB） | 目录递归求和 |
 | 写入落盘 | 每次整库 `JSON.stringify(…, null, 2)` + `tmp → rename` | `lib/store.js#save` |
 | `save()` 调用点 | `engine.js` 87/250、`ingest.js` 483、`maintenance.js` 118/276；维护期另有回滚锚点与提交点（`engine.js` 289/314/354/367/399/443） | grep |
 
-基线里最重要的一条不是数字，是比例：**16.00 MiB 里只有约 158 KB（UTF-8，162,410 B）是「记忆本身」**，其余是可由 `bge-m3` 从正文重算的派生向量。这条决定了 B 组（真源与派生分离）的优先级——见清单。
+基线里最重要的一条不是数字，是比例：**16.05 MiB 里只有约 160 KiB（UTF-8 163,452 B，≈0.97%）是「记忆本身」**，其余 99% 是可由 `bge-m3` 从正文重算的派生向量。这条决定了 B 组（真源与派生分离）的优先级——见清单。
 
 ## 维护约定
 
