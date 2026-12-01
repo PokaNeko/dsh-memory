@@ -423,6 +423,41 @@ test('B3 PINNED 卡不被两两合并、不被过期判断触碰', async () => {
 	assert.equal(store.get('task').status, Status.PINNED);
 });
 
+// ---------------------------------------------------------------- B1 补丁：expire touched 登记
+
+test('B1 expireStaleFacts 软删过期卡时把 id 记入 stats.touched（dream 校验白名单）', async () => {
+	const { store, dataDir } = await makeStore([
+		createCard({ id: 'task1', content: '今晚要交健康报告', createdAt: Date.now() - 8 * 86400000 }),
+		createCard({ id: 'keep1', content: '明天再去拿快递', createdAt: Date.now() - 8 * 86400000 })
+	]);
+	const config = makeConfig({ autoExpire: true });
+	const chat = fakeChat(['{"expired":true,"reason":"已完成"}', '{"expired":false,"reason":"还在推进"}']);
+	const stats = await expireStaleFacts(store, chat, config, new TierManager(config, dataDir));
+	assert.equal(stats.expired, 1);
+	assert.deepEqual(stats.touched, ['task1'], '过期软删的卡必须登记 touched，否则 dream diff 判计划外');
+	assert.equal(store.get('task1').status, Status.SUPERSEDED);
+	assert.equal(store.get('keep1').status, Status.ACTIVE);
+});
+
+test('B1 回归：维护期 autoExpire 过期改动不再触发 dream 校验误报（mvpa1bs80004 死循环）', async () => {
+	const { store, dataDir } = await makeStore([
+		// 复刻生产场景：任务词老卡（ createdAt > 7 天）在维护期被判过期
+		createCard({ id: 'stale1', content: '今晚下楼散步', createdAt: Date.now() - 8 * 86400000, embedding: unitVec(0) }),
+		createCard({ id: 'plain', content: '用户住在辽宁彰武', embedding: unitVec(0) })
+	]);
+	const engine = new MemoryEngine(makeConfig({ dreamDryRun: true, autoExpire: true }), {
+		dataDir,
+		// 同一 chat 服务 expire / tenure / dream 三步：expire 读 expired 字段，dream 读 dedupe/split 空清单
+		chat: async () => '{"expired":true,"dedupe":[],"split":[]}',
+		embed: fakeEmbed()
+	});
+	engine.store = store;
+	engine.tiers = new TierManager(engine.config, dataDir);
+	const stats = await engine.maintenance();
+	assert.equal(stats.status, 'done', `expire 的合法改动在 allowed 名单里，不应 rolled-back：${stats.rolledBack}`);
+	assert.equal(store.get('stale1').status, Status.SUPERSEDED, '过期卡应被软删保留');
+});
+
 // ---------------------------------------------------------------- B4 执行预算
 
 test('B4 提案挂起超时 → 放弃本轮且重试后停止（≤2 次调用）', async () => {
