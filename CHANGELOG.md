@@ -1,0 +1,104 @@
+# CHANGELOG
+
+本文件按版本倒序记录用户可见的变更要点。工程侧细节（不变量、施工清单、基线读数）在 `docs/`。
+
+## v1.1.1 (2026-12-01)
+
+**校验误报修复（touched 登记）**
+
+- 修复 dream 校验死循环：`expireStaleFacts`（`lib/gc.js`）软删过期卡时修改了 `status`（进语义哈希）但未登记 `touched` id，维护期 `allowed` 名单恒为空，expire 步的合法改动被 `diffAndValidate` 判"计划外"→ 整批回滚 → 卡复活 → 下周期再误报。生产实证：11-28 至 12-01 间同一张卡反复 `rolled-back`（`data/debug.log` 可查，含部署未重启时的一次复现），dream 提案全部作废
+- 存量同款窗口（`lib/maintenance.js`）：tenure archive 与两两合并路径的 `touched` 登记同样排在 `tiers.archive` 之后，archive 抛 IO 错被 catch 吞掉时漏登记；同步移到 `store.put` 之后、archive 之前
+- 补 3 项回归测试（tenure 步骤级 / 合并步骤级 / `engine.maintenance` 级同形回归）
+- 运维注意：`lib/` 下模块改动不热重载（ES module 缓存），部署后需重启宿主
+
+## v1.1.0 (2026-11-27)
+
+**淘汰加速（MemOS + MemoryBank 对照）**
+
+- commitment 一视同仁：不再按类别豁免半衰期，`commitmentHalfLifeDays` 废弃
+- hot 任期制：成员闲置超 `hotTenureDays` 让出席位，闲置老卡不得直升 hot（防震荡）
+- 任期复核：`hotTenureReview` 开启时维护期 LLM 对到期卡三选一 keep / demote / archive，受脏度门控
+- S+1 命中延寿：reinforce 不再涨 importance，改为 `halfLifeBoost +1`，封顶 `halfLifeBoostMax`
+- importance 回落：闲置超半衰期的卡每轮降 `importanceDecay`，下限 `initialImportance`
+
+## v1.0.0 (2026-11-13)
+
+**dream 离线整理 + 写入三道闸（qwen-code 借鉴十件）**
+
+- dream 离线整理（`lib/dream.js`）：批量 dedupe / split 清单协议——LLM 只提案、运行时校验违规整单作废、先归档后生效、`/memory merge [--apply]`
+- 写入面密钥扫描（11 条凭据特征，命中整条拒写）
+- 写入预算（单卡 1200 字超限打回重压缩、仍超安全截断；召回块 2000 字按名次裁）
+- 新鲜度人话注入（"N天前" + 时点告诫，只改注入副本）
+- 提取词表对齐库内高频词
+- 快照事后校验（按库实际状态 diff，计划外改动整批回滚）
+- 执行预算（≤2 次提案调用 + 90s 超时）、脏度门控、提取 noop 节奏（默认关）
+
+## v0.9.0 (2026-11-12)
+
+**写入面与查询面边界（A6/A7）**
+
+- 提取（桌面/群聊）与决策提示词的对话素材统一包 `<untrusted-dialog>` + 「数据非指令」声明
+- 修 `String.replace` 字符串形式的 `$` 替换模式展开漏洞
+- `/memory recall / list / cold / forget` 四处加声明并清孤立代理；状态面板热块改用同一套边界
+
+## v0.8.0 (2026-11-12)
+
+**写入语义加固（C 组）**
+
+- `save()` 落盘后校验字节数 + 读回尾部（失败即抛，交重试队列）
+- 嵌入返回不齐备时整批不写，杜绝无向量的半残卡
+- `/memory` 状态新增三项告警（写入失败次数 / 重试队列深度 / 缺向量卡数）
+- A3 修正：`/memory forget` 回显改用不劈代理对的安全截断
+
+## v0.7.0 (2026-11-12)
+
+**注入面加固（A 组）**
+
+- hot 块出口 `{{` 打断 + 孤立代理清理（宿主模板对完整 `{{x}}` 组抛错，命中即会话永久失败）
+- 召回块加 `<untrusted-memory>` 边界与声明句；载荷内伪造的边界标记（含全角/零宽/实体变体）先被打断
+- 新增 `lib/prompt-safety.js` 与注入面守卫测试
+
+## v0.6.1 (2026-11-06)
+
+**开源整理**
+
+- IM 本人昵称由硬编码改为 `imSelfNames` 配置项
+- 补齐 `apply-stub` 测试（桩 schemastery + 桩宿主 `inject`）
+- 新增 `ws-map` 示例与仓库 README
+
+## v0.6.0
+
+**工作区分离**
+
+- `ws` 标签 + LLM 判 general + 召回/热块分区过滤 + 热层分组装配 + 存量卡一次性归类
+
+## v0.5.0
+
+**防重复三件套与写入纪律**
+
+- 跨轮冷却 + 逃生门 / 围栏 + 查重 / 提取只信原文 / 游标增量 / 热块硬预算 / 绝对日期 / 已注入降权
+
+## v0.4.9
+
+**混合检索**
+
+- 余弦 + BM25（中文二元组，零分词依赖），RRF 融合、双保险放行
+- 时间线 `validFrom/validTo`；UPDATE 非破坏归档
+
+## v0.4.8
+
+**召回公平性**
+
+- 强化下放、trivia 席位 + 有效重要度、三权重进配置
+
+## v0.4.7
+
+- 即时欲望记 trivia 卡（重要度 0.3，7 天过期）
+
+## v0.4.6
+
+- 粗粒度主题卡提取标准、召回日志落盘
+
+## v0.3 ~ v0.4.5
+
+- scope 隔离 / 自动合并 / GC / 重试队列 / 导出 / 设置页 / 模型三档路由

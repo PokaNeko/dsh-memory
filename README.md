@@ -182,14 +182,16 @@ node --import ./test/apply-stub/register.mjs test/smoke.test.mjs              # 
 node --import ./test/apply-stub/register.mjs test/injection-surface.test.mjs  # 25 项：注入面净化守卫（{{ 打断 / 不可信边界 / 真源不被污染 / 接线）
 node --import ./test/apply-stub/register.mjs test/write-semantics.test.mjs    # 12 项：写入语义守卫（落盘判据 / 嵌入齐备 / 重试幂等 / 安全截断）
 node --import ./test/apply-stub/register.mjs test/write-boundary.test.mjs     # 17 项：写入面边界 + 查询面声明（含端到端提示词接线、$ 替换模式守卫与 imSelfNames 切换）
-node --import ./test/apply-stub/register.mjs test/dream.test.mjs              # 27 项：dream 组守卫（密钥闸 / 预算 / 词表 / 清单协议 / 快照回滚 / 脏度门控 / 提取节奏）
+node --import ./test/apply-stub/register.mjs test/dream.test.mjs              # 32 项：dream 组守卫（密钥闸 / 预算 / 词表 / 清单协议 / 快照回滚 / 脏度门控 / 提取节奏 / touched 登记补丁）
 node test/client-smoke.test.mjs        # 9 项：设置页渲染与模型列表逻辑（需 React 环境）
 node test/apply-stub/run.mjs           # apply() 链路：桩宿主 + 桩 schemastery，验证注册与钩子不炸
 node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3）
 ```
 
-核心五套既不需要 ollama，也不需要装 dsh —— `apply-stub` 自带 `stubs/` 把宿主包换成本地桩，
-`register.mjs` 负责挂上解析钩子（唯一前提是同级的 `dsh-api-stable` 在位）。只有 `live-smoke.mjs` 会真的调模型。
+核心五套既不需要 ollama，也不需要装 dsh —— 它们**不经过入口 `index.js`**（不经 `../dsh-api-stable` 导入；
+桩加载器 `register.mjs` 只把 `schemastery` 与 `dsh-llm/message` 换成本地桩），公开仓根目录即可直接跑。
+只有 `test/apply-stub/run.mjs`（apply 链路，走真实入口）需要同级 `dsh-api-stable` 与宿主 `node_modules` 在位；
+`live-smoke.mjs` 才会真的调模型。
 
 > 工程侧文档（不变量、施工清单、基线读数）在 [`docs/`](docs/README.md)。要改注入路径或存储层
 > 之前，先读 [注入面契约](docs/注入面契约.md) 的 I1–I7。
@@ -210,6 +212,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.1.1 | 校验误报修复：expire / tenure / 合并三处维护路径软删卡时未登记 `touched`，合法改动被 dream 校验判"计划外"整批回滚（生产实证：11-28 至 12-01 间同一张卡反复回滚）。修复：改动入 store 即登记 touched（`lib/gc.js` + `lib/maintenance.js`），补 3 项回归测试；核心五套 144 项全绿。 |
 | v1.1.0 | 淘汰加速（MemOS + MemoryBank 对照）：**commitment 一视同仁**——不再按类别豁免半衰期，`commitmentHalfLifeDays` 废弃，提取提示词收紧 commitment 仅限"助手尚未完成的承诺/待办"（用户决定/批准一律 fact）；**hot 任期制**（MemOS）——成员闲置超 `hotTenureDays` 让出席位，闲置老卡不得直升 hot，防"出局后下轮又高分直升"的震荡；**任期复核**——`hotTenureReview` 开启时维护期 LLM 对到期卡三选一 keep/demote/archive，受脏度门控；**S+1 命中延寿**（MemoryBank）——reinforce 不再涨 importance，改 `halfLifeBoost +1` 封顶 `halfLifeBoostMax`，`reinforceDelta` 废弃；**importance 回落**——闲置超一个半衰期的卡每轮降 `importanceDecay`，下限 `initialImportance`（旧卡回填 min(当前, 0.7)）。`smoke` 49→58 项、`injection-surface` 24→25 项，全量 148 项 |
 | v1.0.0 | dream 组（qwen-code 借鉴，十件）：写入面密钥扫描（11 条凭据特征，命中整条拒写）；写入预算（单卡 1200 字超限打回重压缩、仍超安全截断；召回块 2000 字按名次裁）；新鲜度人话注入（"N天前" + 时点告诫，只改注入副本）；提取词表对齐库内高频词；dream 离线整理（批量 dedupe/split 清单协议：LLM 只提案、运行时校验违规整单作废、先归档后生效、`/memory merge [--apply]`）；快照事后校验（按库实际状态 diff，计划外改动整批回滚）；执行预算（≤2 次提案调用 + 90s 超时）；脏度门控（无新写入维护期跳过 LLM 步）；提取 noop 节奏（默认关）。新增 `lib/dream.js` 与 27 项守卫测试；补全 v0.6.1 `imSelfNames`（实现 `setSelfNames`：群聊身份段 / 决策人称换算 / 别名归一随配置切换，缺省保持 PokaNeko——修复仓库 index.js 自 v0.6.1 起的悬空导入）；移除实机临时诊断包装；测试入口统一 `register.mjs` 桩注册 |
 | v0.9.0 | 写入面与查询面边界（A6/A7）：提取（桌面/群聊）与决策提示词的对话素材统一包 `<untrusted-dialog>` + 「数据非指令」声明，调优标准零改动；修 `String.replace` 字符串形式的 **$ 替换模式展开**漏洞（群友可借此把提示词前文复制进素材），三处改函数形式；`/memory recall / list / cold / forget` 四处加一行声明并清孤立代理；状态面板热块改用与系统提示同一套边界 |

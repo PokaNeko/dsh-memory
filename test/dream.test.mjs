@@ -455,6 +455,7 @@ test('B1 回归：维护期 autoExpire 过期改动不再触发 dream 校验误�
 	engine.tiers = new TierManager(engine.config, dataDir);
 	const stats = await engine.maintenance();
 	assert.equal(stats.status, 'done', `expire 的合法改动在 allowed 名单里，不应 rolled-back：${stats.rolledBack}`);
+	assert.equal(stats.tenureChecked, 0, '本轮无 tenure 候选，chat mock 返回值不干扰 tenure 步');
 	assert.equal(store.get('stale1').status, Status.SUPERSEDED, '过期卡应被软删保留');
 });
 
