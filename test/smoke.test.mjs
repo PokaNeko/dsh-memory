@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createBackend, PythonBackend } from '../lib/backend.js';
 import { fixedConfig, pickChatRoute, SCALAR_DEFAULTS, STRING_DEFAULTS } from '../lib/config.js';
 import { createDebugAppender, DEFAULT_DEBUG_LOG_MAX_BYTES, normalizeMaxBytes, rotateIfTooLarge } from '../lib/debuglog.js';
 import { applyLegacyWsMap, MemoryEngine } from '../lib/engine.js';
@@ -1587,4 +1588,83 @@ test('pickChatRoute：只认白名单（含空白与大小写），返回值恒�
 		// 返回值域必须是三档之一——闭包里所有比较点都靠它
 		assert.ok(['local', 'openai', 'dsh'].includes(route));
 	}
+});
+
+// ----------------------------------------------------------------------
+// CL-5：python 后端 HTTP 桥（lib/backend.js，此前零覆盖）
+// ----------------------------------------------------------------------
+/** 用临时 fetch 桩跑一段代码，结束后恢复真 fetch（绝不能永久替换全局）。 */
+async function withFetchStub(impl, run) {
+	const original = globalThis.fetch;
+	globalThis.fetch = impl;
+	try {
+		return await run();
+	} finally {
+		globalThis.fetch = original;
+	}
+}
+
+test('python 后端：HTTP 非 2xx 抛「HTTP <状态> <路径>」；响应体不可解析时异常向上传播', async () => {
+	const backend = new PythonBackend({ pythonUrl: 'http://127.0.0.1:65530' }, null);
+	await withFetchStub(async () => ({ ok: false, status: 503, json: async () => ({}) }), async () => {
+		await assert.rejects(() => backend.recall('q', 3), /python 后端 HTTP 503 .*\/recall/);
+		await assert.rejects(() => backend.hotBlock(), /python 后端 HTTP 503 .*\/hot/);
+	});
+	// json() 自己失败不是后端包装的错，但也不能被静默吞成空结果
+	await withFetchStub(async () => ({ ok: true, json: async () => { throw new SyntaxError('Unexpected token <'); } }), async () => {
+		await assert.rejects(() => backend.searchCold('k'), /Unexpected token/);
+	});
+});
+
+test('python 后端：空响应字段回落默认值，URL 尾斜杠归一', async () => {
+	const backend = new PythonBackend({ pythonUrl: 'http://127.0.0.1:65530//' }, null);
+	assert.equal(backend.url, 'http://127.0.0.1:65530', '构造时把尾斜杠全部去掉');
+	const urls = [];
+	await withFetchStub(
+		async (url) => {
+			urls.push(String(url));
+			return { ok: true, json: async () => ({}) };
+		},
+		async () => {
+			assert.deepEqual(await backend.recall('q', 3), []);
+			assert.equal(await backend.hotBlock(), '[长期记忆]（空）');
+			assert.equal(await backend.searchCold('k'), '');
+			assert.deepEqual(await backend.forget('x'), []);
+		}
+	);
+	// 一次断言直接锁住「拼接后没有双斜杠」：正反两个方向都查
+	for (const url of urls) {
+		assert.ok(url.startsWith('http://127.0.0.1:65530/'), `URL 前缀不对：${url}`);
+		assert.ok(!url.includes('//', 'http://'.length), `拼接后出现双斜杠：${url}`);
+	}
+});
+
+test('python 后端 init：自动启动门控与「没配脚本」两条早退路径都不 spawn', async () => {
+	const warnings = [];
+	const logger = { warn: (m) => warnings.push(m), info: () => {} };
+	// ① autoStart=false + 脚本已配：门控必须拦住（否则这里真的会去 spawn python）
+	const gated = new PythonBackend(
+		{ pythonUrl: 'http://127.0.0.1:65530', pythonAutoStart: false, pythonScript: 'D:/不存在/http_server.py' },
+		logger
+	);
+	await withFetchStub(async () => { throw new Error('ECONNREFUSED'); }, async () => {
+		await gated.init(); // 健康检查失败不是错误路径，不该抛
+		assert.equal(gated.child, null, 'pythonAutoStart=false 时不该 spawn');
+	});
+	assert.equal(warnings.length, 0, '门控拦住时连警告都不该有');
+	// ② autoStart=true 但没配 pythonScript：只警告不 spawn
+	const noScript = new PythonBackend({ pythonUrl: 'http://127.0.0.1:65530', pythonAutoStart: true }, logger);
+	await withFetchStub(async () => { throw new Error('ECONNREFUSED'); }, async () => {
+		await noScript.init();
+		assert.equal(noScript.child, null, '没配 pythonScript 就不该 spawn');
+	});
+	assert.ok(warnings.some((w) => w.includes('pythonScript')), '要留一条可诊断的警告');
+});
+
+test('createBackend：按 backend 配置选实现（python 档不需要引擎依赖）', () => {
+	const py = createBackend({ backend: 'python', pythonUrl: 'http://127.0.0.1:8765' }, {}, null);
+	assert.equal(py.kind, 'python');
+	assert.equal(typeof py.recall, 'function');
+	const local = createBackend({ backend: 'local' }, { dataDir: 'D:/x', chat: null, embed: null }, null);
+	assert.equal(local.kind, 'local');
 });
