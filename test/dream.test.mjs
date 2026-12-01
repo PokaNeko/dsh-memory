@@ -18,7 +18,7 @@ import { diffAndValidate, dreamConsolidate, renderCandidates, renderProposal, sn
 import { expireStaleFacts } from '../lib/gc.js';
 import { collectVocabulary, renderVocabulary, runIngest, shouldSkipExtract } from '../lib/ingest.js';
 import { ageDays, ageText, LIMITS, stalenessCaveat, validateBudget, createCard, Status, Tier } from '../lib/models.js';
-import { autoMergeSimilar } from '../lib/maintenance.js';
+import { autoMergeSimilar, reviewTenureExpired } from '../lib/maintenance.js';
 import { MemoryEngine } from '../lib/engine.js';
 import { MemoryStore } from '../lib/store.js';
 import { scanSecrets } from '../lib/prompt-safety.js';
@@ -456,6 +456,47 @@ test('B1 回归：维护期 autoExpire 过期改动不再触发 dream 校验误�
 	const stats = await engine.maintenance();
 	assert.equal(stats.status, 'done', `expire 的合法改动在 allowed 名单里，不应 rolled-back：${stats.rolledBack}`);
 	assert.equal(store.get('stale1').status, Status.SUPERSEDED, '过期卡应被软删保留');
+});
+
+test('B1 补丁：tenure archive 抛错被 catch 吞掉时 stats.touched 已登记（改动落库在先）', async () => {
+	const { store } = await makeStore([
+		createCard({ id: 't1', content: '长期有效的记忆卡', status: Status.ACTIVE, tier: Tier.HOT, lastAccessed: Date.now() - 8 * 86400000 })
+	]);
+	const boomTiers = { archive: async () => { throw new Error('io boom'); } };
+	const stats = await reviewTenureExpired(store, async () => '{"verdict":"archive"}', makeConfig({}), boomTiers);
+	assert.equal(stats.checked, 1);
+	assert.deepEqual(stats.touched, ['t1'], 'put 已发生，archive 抛错也不能漏登记');
+	assert.equal(store.get('t1').status, Status.SUPERSEDED);
+});
+
+test('B1 补丁：autoMerge archive 抛错时 keep/drop 双登记（步骤级；链式候选由局部 touched 兜底，未单测）', async () => {
+	const { store } = await makeStore([
+		createCard({ id: 'ka', content: '用户喜欢喝碳酸饮料', embedding: unitVec(0) }),
+		createCard({ id: 'kb', content: '用户爱喝碳酸饮料', embedding: unitVec(0) })
+	]);
+	const boomTiers = { archive: async () => { throw new Error('io boom'); } };
+	const stats = await autoMergeSimilar(store, async () => '{"content":"用户喜欢碳酸饮料"}', fakeEmbed(), makeConfig({}), boomTiers);
+	assert.equal(stats.merged, 0, 'archive 抛错 → 本轮不算成功合并（保留原计数语义）');
+	assert.deepEqual([...stats.touched].sort(), ['ka', 'kb'], '但两处 put 已发生，双登记不能漏');
+	assert.equal(store.get('kb').status, Status.SUPERSEDED);
+});
+
+test('B1 补丁：engine.maintenance 下 tenure archive 抛错被吞后整轮仍 done（同形回归）', async () => {
+	const { store, dataDir } = await makeStore([
+		createCard({ id: 'hot1', content: '长期有效的记忆', status: Status.ACTIVE, tier: Tier.HOT, lastAccessed: Date.now() - 8 * 86400000 }),
+		createCard({ id: 'plain', content: '普通事实卡' })
+	]);
+	const engine = new MemoryEngine(makeConfig({ dreamDryRun: true, autoExpire: true }), {
+		dataDir,
+		// 同一 chat 服务 expire / tenure / dream：expire 不动（expired:false）、tenure 归档、dream 空清单
+		chat: async () => '{"verdict":"archive","expired":false,"dedupe":[],"split":[]}',
+		embed: fakeEmbed()
+	});
+	engine.store = store;
+	engine.tiers = { archive: async () => { throw new Error('io boom'); } };
+	const stats = await engine.maintenance();
+	assert.equal(stats.status, 'done', `archive 抛错被 catch 吞掉而 touched 已登记，不应 rolled-back：${stats.rolledBack}`);
+	assert.equal(store.get('hot1').status, Status.SUPERSEDED, '卡已改动（归档行缺失属取舍）');
 });
 
 // ---------------------------------------------------------------- B4 执行预算
