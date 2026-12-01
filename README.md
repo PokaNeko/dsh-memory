@@ -99,6 +99,8 @@ git clone https://github.com/PokaNeko/dsh-memory.git
 | `wsIsolation` | `true` | 工作区记忆分离 |
 | `exportDir` | `''` | 记忆快照导出目录，留空 = 不导出 |
 | `debug` | `false` | `data/debug.log` 里记写入/维护明细（召回结论始终记录） |
+| `debugLogMaxBytes` | `5242880` | `debug.log` 大小上限（v1.3.0，字节）：超限整份改名成 `debug.log.1`（只留一份旧日志）后继续写，堵住无上限增长；每 200 次追加抽样检查一次大小 |
+| `backupKeep` | `5` | `data/backup` 里 `auto-*` 自动备份保留份数（v1.3.0）；**手动备份（文件名不带 `auto-` 前缀）永不自动删** |
 
 > `imSelfNames` 是给 QQ/微信桥用的。群聊里 `user` 消息带 `[名字 (ID)]` 身份前缀，插件靠它区分
 > "你"和"群友"。留空默认按 `PokaNeko` 识别；昵称不同就填上，否则你自己在群里的发言会被当成群友事实。
@@ -213,6 +215,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.3.0 | 无上限增长点封顶：`debug.log` 按 `debugLogMaxBytes`（默认 5 MB）轮转成 `debug.log.1`（只留一份旧日志，每 200 次追加抽样检查，`lib/debuglog.js`）；`data/backup` 的 `auto-*` 备份按 `backupKeep`（默认 5）保留，**手动备份永不自动删**（`lib/store.js` 里 `auto-` 前缀是硬边界）；新增 hot 预算观测日志（步骤 5，只观测不改行为）：每轮渲染记「候选 / 注入 / 截断 / 被截最高调度分 / 用量」。新增 11 项守卫测试（轮转 5 + 备份保留 3 + 观测 3） |
 | v1.2.0 | dsh 路由备选轮换：`dshFallbackModels` 配置（静态条目 / `{"provider":"auto"}` 动态展开当前可用云端模型）——主模型失败（no adapter / 连不上 / 超时）按序轮换、首个成功即停，外部主动取消不轮换；主路由未配时跳过主模型走备选（忘换模型的兜底）。`parseFallbackModels` 宽松解析（坏条目跳过、坏 JSON 不伤主路由），切换过程走 debug 日志。 |
 | v1.1.1 | 校验误报修复：expire / tenure / 合并三处维护路径软删卡时未登记 `touched`，合法改动被 dream 校验判"计划外"整批回滚（生产实证：11-28 至 12-01 间同一张卡反复回滚）。修复：改动入 store 即登记 touched（`lib/gc.js` + `lib/maintenance.js`），补 3 项回归测试；核心五套 144 项全绿。 |
 | v1.1.0 | 淘汰加速（MemOS + MemoryBank 对照）：**commitment 一视同仁**——不再按类别豁免半衰期，`commitmentHalfLifeDays` 废弃，提取提示词收紧 commitment 仅限"助手尚未完成的承诺/待办"（用户决定/批准一律 fact）；**hot 任期制**（MemOS）——成员闲置超 `hotTenureDays` 让出席位，闲置老卡不得直升 hot，防"出局后下轮又高分直升"的震荡；**任期复核**——`hotTenureReview` 开启时维护期 LLM 对到期卡三选一 keep/demote/archive，受脏度门控；**S+1 命中延寿**（MemoryBank）——reinforce 不再涨 importance，改 `halfLifeBoost +1` 封顶 `halfLifeBoostMax`，`reinforceDelta` 废弃；**importance 回落**——闲置超一个半衰期的卡每轮降 `importanceDecay`，下限 `initialImportance`（旧卡回填 min(当前, 0.7)）。`smoke` 49→58 项、`injection-surface` 24→25 项，全量 148 项 |

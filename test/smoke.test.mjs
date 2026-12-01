@@ -6,10 +6,12 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, utimes } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createDebugAppender, DEFAULT_DEBUG_LOG_MAX_BYTES, normalizeMaxBytes, rotateIfTooLarge } from '../lib/debuglog.js';
 import { applyLegacyWsMap, MemoryEngine } from '../lib/engine.js';
 import { autoExportMemory, exportStore } from '../lib/exporter.js';
 import { expireStaleFacts, purgeStale } from '../lib/gc.js';
@@ -17,7 +19,7 @@ import { sameFactNormalized } from '../lib/ingest.js';
 import { classifySession, IM_SENDER_RE, isUsefulLine, senderIdsOf } from '../lib/im.js';
 import { extractJson, makeDshChatFn, parseFallbackModels, stripThink } from '../lib/llm.js';
 import { Category, createCard, decayImportance, reinforce, Status, Tier } from '../lib/models.js';
-import { bigramsOf } from '../lib/store.js';
+import { bigramsOf, MemoryStore } from '../lib/store.js';
 import { collectModelCatalog, parseRuntimeList, stripV1 } from '../lib/model-catalog.js';
 import { drainRetryQueue, enqueueRetry, loadRetryQueue, saveRetryQueue } from '../lib/retry.js';
 import {
@@ -78,6 +80,7 @@ function makeConfig(overrides = {}) {
 		wRelevance: 0.5,
 		wImportance: 0.3,
 		wFreshness: 0.2,
+		backupKeep: 5,
 		// dream 组（qwen-code 借鉴施工清单）：存量测试锁定**旧行为**——
 		// dirtyGate:false = 维护期每轮全量跑 LLM 步；dreamManifest:false = 旧两两
 		// 合并（fake chat 脚本是 MERGE_PROMPT 格式）。新协议行为由 dream.test.mjs 锁定。
@@ -507,6 +510,191 @@ test('自动轮换备份：首备成功、24h 内节流', async () => {
 	assert.equal(await engine.store.backupRotating(5), false); // 24h 内节流
 	const files = (await readdir(join(dataDir, 'backup'))).filter((f) => f.startsWith('auto-'));
 	assert.equal(files.length, 1);
+});
+
+// ----------------------------------------------------------------------
+// v1.3.0 无上限增长点：debug.log 轮转 + auto 备份保留上限 + hot 预算观测
+// ----------------------------------------------------------------------
+test('debug.log 轮转：超限改名成 .1，旧 .1 被新内容顶掉', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'dshlog-'));
+	const file = join(dir, 'debug.log');
+	await writeFile(file, 'x'.repeat(4096), 'utf8');
+	await writeFile(`${file}.1`, 'old', 'utf8');
+	assert.equal(await rotateIfTooLarge(file, 1024), true);
+	assert.equal(await readFile(`${file}.1`, 'utf8'), 'x'.repeat(4096)); // 旧 .1 被替换，只留一份
+	assert.equal(existsSync(file), false); // 原名腾空，下一次 append 重建
+});
+
+test('debug.log 轮转：未超限不动、没有文件也不报错', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'dshlog2-'));
+	const file = join(dir, 'debug.log');
+	await writeFile(file, 'y'.repeat(512), 'utf8');
+	assert.equal(await rotateIfTooLarge(file, 1024), false);
+	assert.equal(existsSync(`${file}.1`), false);
+	assert.equal(existsSync(file), true);
+	assert.equal(await rotateIfTooLarge(join(dir, 'nope.log'), 1024), false); // 还没有日志
+});
+
+test('debug.log 轮转：旧 .1 删不掉就放弃轮转，当前行照样写进去（不吞日志）', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'dshlog4-'));
+	const file = join(dir, 'debug.log');
+	await writeFile(file, 'z'.repeat(2048), 'utf8');
+	await mkdir(`${file}.1`, { recursive: true }); // 把 .1 占成目录：rm(force) 不递归，删目录必抛
+	const appender = createDebugAppender(file, () => 1024, { checkEvery: 1 });
+	assert.equal(await appender('line-not-swallowed\n'), true, '轮转失败不能让追加失败');
+	const written = await readFile(file, 'utf8');
+	assert.ok(written.endsWith('line-not-swallowed\n'), '当前行必须落在原文件里');
+	assert.equal(await rotateIfTooLarge(file, 1024), false, '删不掉旧 .1 时返回 false 而不是抛');
+});
+
+test('debugLogMaxBytes 兜底：非法值回落默认 5 MB，合法值向下取整', () => {
+	assert.equal(normalizeMaxBytes(0), DEFAULT_DEBUG_LOG_MAX_BYTES);
+	assert.equal(normalizeMaxBytes(-5), DEFAULT_DEBUG_LOG_MAX_BYTES);
+	assert.equal(normalizeMaxBytes(Number.NaN), DEFAULT_DEBUG_LOG_MAX_BYTES);
+	assert.equal(normalizeMaxBytes(undefined), DEFAULT_DEBUG_LOG_MAX_BYTES);
+	assert.equal(normalizeMaxBytes(512), DEFAULT_DEBUG_LOG_MAX_BYTES, '低于下限 1 KB 回落默认值');
+	assert.equal(normalizeMaxBytes(2048.9), 2048);
+});
+
+test('debug appender：抽样检查到超限就轮转，新写入落在新文件', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'dshlog3-'));
+	const file = join(dir, 'debug.log');
+	const appender = createDebugAppender(file, () => 1024, { checkEvery: 1 });
+	assert.equal(await appender('first\n'), true);
+	await writeFile(file, 'z'.repeat(2048), 'utf8'); // 手塞超限
+	assert.equal(await appender('second\n'), true);
+	assert.equal((await readFile(`${file}.1`, 'utf8')).length, 2048); // 旧内容整份进 .1
+	assert.equal(await readFile(file, 'utf8'), 'second\n');           // 新行写进新文件
+});
+
+test('auto 备份保留上限：7 份 auto + 2 份手动，keep=5 → 5 auto + 2 手动', async () => {
+	const { engine, dataDir } = await makeEngine();
+	const dir = join(dataDir, 'backup');
+	await mkdir(dir, { recursive: true });
+	const base = Date.now() - 30 * 86400000;
+	const manuals = ['cards-预ws分离-20261103.json', 'cards-20261028-v034.json'];
+	// 7 份旧 auto，mtime 递增——最老的应被淘汰
+	for (let i = 1; i <= 7; i += 1) {
+		const name = `auto-2026110${i}-1200.json`;
+		await writeFile(join(dir, name), '{}', 'utf8');
+		await utimes(join(dir, name), new Date(base + i * 1000), new Date(base + i * 1000));
+	}
+	for (const name of manuals) await writeFile(join(dir, name), '{}', 'utf8');
+	await engine.store.save();
+	assert.equal(await engine.store.backupRotating(5), true);
+	const left = (await readdir(dir)).filter((f) => f.startsWith('auto-'));
+	assert.equal(left.length, 5);
+	assert.ok(!left.includes('auto-20261101-1200.json'), '最老的一份应被淘汰');
+	assert.deepEqual((await readdir(dir)).filter((f) => f.startsWith('cards-')).sort(), [...manuals].sort());
+});
+
+test('auto 备份保留上限：keep=1 也只删 auto-*，手动备份永远不碰', async () => {
+	const { engine, dataDir } = await makeEngine();
+	const dir = join(dataDir, 'backup');
+	await mkdir(dir, { recursive: true });
+	const base = Date.now() - 30 * 86400000;
+	for (const name of ['auto-20261101-1200.json', 'auto-20261102-1200.json', 'auto-20261103-1200.json']) {
+		await writeFile(join(dir, name), '{}', 'utf8');
+		await utimes(join(dir, name), new Date(base), new Date(base));
+	}
+	await writeFile(join(dir, 'cards-manual-20261103.json'), '{}', 'utf8');
+	await engine.store.save();
+	assert.equal(await engine.store.backupRotating(1), true);
+	const names = await readdir(dir);
+	assert.equal(names.filter((f) => f.startsWith('auto-')).length, 1);
+	assert.deepEqual(names.filter((f) => f.startsWith('cards-')), ['cards-manual-20261103.json']);
+});
+
+test('hot 预算观测：渲染统计给出候选/注入/截断数与被截最高分', async () => {
+	// 30 字预算 + 每卡 10 字 → 只装得下前 3 张，剩下的进 dropped
+	const { engine } = await makeEngine({ hotBudgetChars: 30 });
+	for (const [text, importance] of [['AAAAAAAAAA', 0.9], ['BBBBBBBBBB', 0.8], ['CCCCCCCCCC', 0.7], ['DDDDDDDDDD', 0.6]]) {
+		seed(engine, text, Category.FACT, importance).tier = Tier.HOT;
+	}
+	let stats = null;
+	const text = engine.tiers.renderHotBlock(engine.store.hot(), (s) => { stats = s; });
+	assert.equal(stats.candidates, 4);
+	assert.equal(stats.dropped, 1);
+	assert.equal(stats.injected, 3);
+	assert.equal(stats.budget, 30);
+	assert.ok(stats.highestDroppedScore > 0, '被截的最高分应是正数');
+	assert.match(text, /还有 1 条因字符预算未展示/);
+});
+
+test('hot 预算观测：engine.hotBlock 把截断统计交给日志钩子', async () => {
+	const dataDir = await mkdtemp(join(tmpdir(), 'dshmem-'));
+	const lines = [];
+	const engine = new MemoryEngine(makeConfig({ hotBudgetChars: 30 }), {
+		dataDir,
+		chat: null,
+		embed: bigramEmbed,
+		log: (line) => lines.push(line)
+	});
+	await engine.init();
+	for (const [text, importance] of [['AAAAAAAAAA', 0.9], ['BBBBBBBBBB', 0.8], ['CCCCCCCCCC', 0.7], ['DDDDDDDDDD', 0.6]]) {
+		seed(engine, text, Category.FACT, importance).tier = Tier.HOT;
+	}
+	engine.hotBlock();
+	assert.equal(lines.length, 1);
+	assert.match(lines[0], /ws=\*/);
+	assert.match(lines[0], /候选4/);
+	assert.match(lines[0], /截断1/);
+	assert.match(lines[0], /用量30\/30/);
+});
+
+test('hot 预算观测是旁路：onStats 抛错不影响渲染结果', async () => {
+	const { engine } = await makeEngine({ hotBudgetChars: 30 });
+	for (const [text, importance] of [['AAAAAAAAAA', 0.9], ['BBBBBBBBBB', 0.8], ['CCCCCCCCCC', 0.7], ['DDDDDDDDDD', 0.6]]) {
+		seed(engine, text, Category.FACT, importance).tier = Tier.HOT;
+	}
+	const cards = engine.store.hot();
+	const text = engine.tiers.renderHotBlock(cards, () => {
+		throw new Error('观测回调炸了');
+	});
+	assert.match(text, /AAAAAAAAAA/, '回调抛错不能把渲染带崩');
+	assert.match(text, /还有 1 条因字符预算未展示/);
+	// 空卡片分支同样走 emitStats：回调抛错也不能让"空记忆"渲染失败
+	const emptyText = engine.tiers.renderHotBlock([], () => {
+		throw new Error('空分支回调也炸');
+	});
+	assert.equal(emptyText, '[长期记忆]（空）');
+});
+
+test('auto 备份：copyFile 失败时一份旧备份都不删（先建后删的边界）', async () => {
+	// 直接用 store 指向一个不存在的 cards.json：copyFile 必抛 ENOENT
+	const dir = await mkdtemp(join(tmpdir(), 'dshbak-'));
+	const store = new MemoryStore(join(dir, 'cards.json'));
+	const backupDir = join(dir, 'backup');
+	await mkdir(backupDir, { recursive: true });
+	const base = Date.now() - 30 * 86400000;
+	for (const name of ['auto-20261101-1200.json', 'auto-20261102-1200.json', 'auto-20261103-1200.json']) {
+		await writeFile(join(backupDir, name), '{}', 'utf8');
+		await utimes(join(backupDir, name), new Date(base), new Date(base));
+	}
+	assert.equal(await store.backupRotating(1), false, '源文件不在 → 备份失败');
+	assert.deepEqual(
+		(await readdir(backupDir)).sort(),
+		['auto-20261101-1200.json', 'auto-20261102-1200.json', 'auto-20261103-1200.json'],
+		'copy 失败不能先删旧备份'
+	);
+});
+
+test('backupKeep 兜底：非法值回落 5，且不因此删掉手动备份', async () => {
+	const { engine, dataDir } = await makeEngine();
+	const dir = join(dataDir, 'backup');
+	await mkdir(dir, { recursive: true });
+	const base = Date.now() - 30 * 86400000;
+	for (let i = 1; i <= 7; i += 1) {
+		const name = `auto-2026110${i}-1200.json`;
+		await writeFile(join(dir, name), '{}', 'utf8');
+		await utimes(join(dir, name), new Date(base + i * 1000), new Date(base + i * 1000));
+	}
+	await writeFile(join(dir, 'cards-manual.json'), '{}', 'utf8');
+	await engine.store.save();
+	assert.equal(await engine.store.backupRotating(0), true, 'keep=0 不是"全删"，按默认 5 处理');
+	const names = await readdir(dir);
+	assert.equal(names.filter((f) => f.startsWith('auto-')).length, 5);
+	assert.deepEqual(names.filter((f) => f.startsWith('cards-')), ['cards-manual.json']);
 });
 
 // ----------------------------------------------------------------------

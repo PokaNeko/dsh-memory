@@ -28,6 +28,8 @@ import {
 	requireApi
 } from '../dsh-api-stable/lib/index.js';
 import { createBackend } from './lib/backend.js';
+// v1.3.0：debug.log 大小轮转（一次 append 一次 stat 太贵，抽样检查，见 lib/debuglog.js）
+import { createDebugAppender } from './lib/debuglog.js';
 import { autoExportMemory, exportStore } from './lib/exporter.js';
 import { classifySession, isUsefulLine, senderIdsOf } from './lib/im.js';
 // dream-C2：提取 noop 节奏的跳过判定（纯函数，见 lib/ingest.js）
@@ -94,6 +96,7 @@ export const Config = z.object({
 	autoExpire: z.boolean().default(true).volatile().description('维护期过期判断（v0.3.4）：创建超 7 天且含任务词的卡问一次 LLM 是否已过时，过期的软删归档，每轮最多 5 张'),
 	gcSupersededDays: z.number().step(1).min(1).default(14).volatile().description('自动清理（v0.3.4）：superseded 软删卡保留天数，超龄硬删（cold 归档与轮换备份里有底）'),
 	gcColdDays: z.number().step(1).min(1).default(30).volatile().description('自动清理（v0.3.4）：cold 层未访问保留天数，超龄硬删（cold 本就不可召回）'),
+	backupKeep: z.number().step(1).min(1).default(5).volatile().description('自动备份保留份数（v1.3.0）：data/backup 下 auto-* 只留最近这么份；手动备份（文件名不含 auto- 前缀）永不自动删'),
 	retryQueue: z.boolean().default(true).volatile().description('写入失败重试队列（v0.3.4）：LLM 传输失败的对话窗存盘，下次写入成功或维护期重放，最多 5 次/48h'),
 	autoRemember: z.boolean().default(true).volatile().description('轮次结束时自动提炼事实写入记忆'),
 	imRememberMode: z.string().default('group').volatile().description('IM 会话（QQ/微信，cwd 非 profiles）写入模式：off=不写 / pinned-only=仅显式记住 / group=群聊攒批提炼'),
@@ -129,7 +132,8 @@ export const Config = z.object({
 	noneAddThreshold: z.number().min(0).max(1).default(0.5).description('NONE 兜底阈值：新事实与所有旧卡相似度都低于此值时强制 ADD（防 4B 误判）'),
 
 	// ---- 调试 ----
-	debug: z.boolean().default(false).volatile().description('在日志里输出召回/写入明细')
+	debug: z.boolean().default(false).volatile().description('在日志里输出召回/写入明细'),
+	debugLogMaxBytes: z.number().step(1).min(1024).default(5 * 1024 * 1024).volatile().description('debug.log 大小上限（字节，v1.3.0）：超过就把整份改名成 debug.log.1（只留一份旧日志）再继续写，堵无上限增长')
 });
 
 /** 当前插件目录。 */
@@ -216,6 +220,7 @@ export function apply(ctx, config) {
 		autoExpire: true,
 		gcSupersededDays: 14,
 		gcColdDays: 30,
+		backupKeep: 5,
 		retryQueue: true,
 		pythonAutoStart: false,
 		// dream 组（qwen-code 借鉴施工清单）
@@ -227,7 +232,8 @@ export function apply(ctx, config) {
 		dreamDryRun: true,
 		dirtyGate: true,
 		dirtyThreshold: 20,
-		noopSkip: false
+		noopSkip: false,
+		debugLogMaxBytes: 5 * 1024 * 1024
 	};
 	const STRING_DEFAULTS = {
 		backend: 'local',
@@ -338,7 +344,14 @@ export function apply(ctx, config) {
 	});
 
 	syncConfig();
-	backend = createBackend(liveConfig, { dataDir, chat, embed }, logger);
+	// log 钩子：engine 的 hot 预算观测（步骤 5）与 dream 切换走同一条 debug 流水。
+	// debugLog 在本函数后面才定义（TDZ），这里只传闭包——被调用时早已初始化；
+	// 万一提前调用，try/catch 吞掉 ReferenceError，不影响主流程。
+	backend = createBackend(
+		liveConfig,
+		{ dataDir, chat, embed, log: (line) => { try { void debugLog(line); } catch { /* TDZ/异常不影响召回 */ } } },
+		logger
+	);
 	if (backend.engine) Object.assign(backend.engine.config, liveConfig);
 
 	// ---- ollama 进程托管：dsh 开 → 没有就拉起；dsh 关 → 停掉自己拉起的 ----
@@ -417,16 +430,15 @@ export function apply(ctx, config) {
 	const RECALL_ESCAPE_RE = /记得|还记得|记忆|remember|memory/i;
 	const debugOn = () => readConfigValue(config.debug) === true;
 
-	/** 调试流水：跟 debug 开关走（排障期在 yml 开着；平时可关省 I/O）。v0.2.5 前是无条件写。 */
+	/**
+	 * 调试流水（v1.3.0 起带大小轮转）：跟 debug 开关走（排障期在 yml 开着；平时可关省 I/O）。
+	 * v0.2.5 前是无条件写；debug.log 与 diag 直写共用同一个追加器，轮转检查也共用。
+	 */
+	const debugFile = join(dataDir, 'debug.log');
+	const debugAppender = createDebugAppender(debugFile, () => readConfigValue(config.debugLogMaxBytes));
 	const debugLog = async (line) => {
 		if (!debugOn()) return;
-		try {
-			const { appendFile, mkdir } = await import('node:fs/promises');
-			await mkdir(dataDir, { recursive: true });
-			await appendFile(join(dataDir, 'debug.log'), `${new Date().toISOString()} ${line}\n`, 'utf8');
-		} catch {
-			/* 不影响主流程 */
-		}
+		await debugAppender(`${new Date().toISOString()} ${line}\n`);
 	};
 
 	const refreshHot = async () => {
@@ -585,13 +597,7 @@ export function apply(ctx, config) {
 	// ==================================================================
 	/** 诊断专用：绕过 debugOn 门禁直写 debug.log（v0.4.6 召回排查期临时保留）。 */
 	const rawLog = async (line) => {
-		try {
-			const { appendFile, mkdir } = await import('node:fs/promises');
-			await mkdir(dataDir, { recursive: true });
-			await appendFile(join(dataDir, 'debug.log'), `${new Date().toISOString()} [raw] ${line}\n`, 'utf8');
-		} catch {
-			/* 不影响主流程 */
-		}
+		await debugAppender(`${new Date().toISOString()} [raw] ${line}\n`);
 	};
 	ctx.on(
 		'agent/pre-step',
