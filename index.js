@@ -99,6 +99,7 @@ export const Config = z.object({
 	gcSupersededDays: z.number().step(1).min(1).default(14).volatile().description('自动清理（v0.3.4）：superseded 软删卡保留天数，超龄硬删（cold 归档与轮换备份里有底）'),
 	gcColdDays: z.number().step(1).min(1).default(30).volatile().description('自动清理（v0.3.4）：cold 层未访问保留天数，超龄硬删（cold 本就不可召回）'),
 	backupKeep: z.number().step(1).min(1).default(5).volatile().description('自动备份保留份数（v1.3.0）：data/backup 下 auto-* 只留最近这么份；手动备份（文件名不含 auto- 前缀）永不自动删'),
+	vectorStore: z.enum(['inline', 'sidecar']).default('inline').volatile().description('向量存放（B 组·真源与派生分离）：sidecar=向量独立写 vectors.bin，cards.json 只剩纯文本（百 KB 级、可 diff、备份轻）；inline=向量嵌在 cards.json（旧格式）。开关只控制写，读自动识别两种格式；切换用 scripts/migrate-vectors-sidecar.mjs（先 --dry-run）'),
 	retryQueue: z.boolean().default(true).volatile().description('写入失败重试队列（v0.3.4）：LLM 传输失败的对话窗存盘，下次写入成功或维护期重放，最多 5 次/48h'),
 	autoRemember: z.boolean().default(true).volatile().description('轮次结束时自动提炼事实写入记忆'),
 	imRememberMode: z.string().default('group').volatile().description('IM 会话（QQ/微信，cwd 非 profiles）写入模式：off=不写 / pinned-only=仅显式记住 / group=群聊攒批提炼'),

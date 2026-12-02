@@ -1653,6 +1653,7 @@ test('config 默认值表：关键字段与文档一致，两张表不重键', (
 	assert.equal(STRING_DEFAULTS.localRuntimes, '[]');
 	assert.equal(STRING_DEFAULTS.dshFallbackModels, '[]');
 	assert.equal(STRING_DEFAULTS.exportFormat, 'md');
+	assert.equal(STRING_DEFAULTS.vectorStore, 'inline'); // B1：默认 inline=旧格式，合并即零行为变化
 	// 表不能空也不能被整段搬丢：搬表最容易的事故是「整个键消失」，抽查抓不住
 	assert.ok(Object.keys(SCALAR_DEFAULTS).length >= 30, '标量表键数异常（搬丢了？）');
 	assert.ok(Object.keys(STRING_DEFAULTS).length >= 10, '字符串表键数异常（搬丢了？）');
