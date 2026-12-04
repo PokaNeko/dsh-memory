@@ -2,6 +2,17 @@
 
 本文件按版本倒序记录用户可见的变更要点。工程侧细节（不变量、施工清单、基线读数）在 `docs/`。
 
+## v1.4.0 (2026-12-04)
+
+**真源与派生分离：向量出库（B 组）**
+
+- `cards.json` 从 16.8 MB 瘦身到 **0.6 MB**（-97%）：embedding 向量分离到 `vectors.bin`（Float32 定长行）+ `vectors.idx.json`（id→行号 + sha256 指纹）。新增 `vectorStore` 配置，默认 `inline` 零行为变化；切 `sidecar` 后 load 自动双格式识别（旧格式直接用），save 三段落盘（bin → idx → cards.json），文本可 diff、改一张卡只动一行。
+- 读侧一致性校验（行结构 / 尺寸 / **指纹**）任一失败整库拒绝（方向=待重建 + 可见警告），绝不读错位向量；指纹专门封死「bin→idx 两段写之间等行数崩溃窗口」的静默错位。
+- 新增迁移 / 重建脚本：`scripts/migrate-vectors-sidecar.mjs`（写前拦截重复 id/维度不符、--dry-run 零写入、手动备份永不轮换删、写入后抽样校验、失败自动回滚、幂等）与 `scripts/rebuild-vectors.mjs`（queue / --ids / --all；换 embedding 模型用 `--all` 全量重算，维度不符拒绝而非错位写，自带 ollama embed 客户端不依赖宿主 runtime）。
+- 真库迁移完成（2026-12-02）：819 卡 0 半残、维度全 1024，验收线 <1 MB（实测 0.56 MB）；48h 观察（12-02~12-04）819→897 卡零异常，auto 备份单份从 15~18 MB 降到 0.6 MB。
+- 新增守卫测试 28 项：truth-derived 12（含崩溃窗口指纹测试）+ migrate-sidecar 14 + 备份断言 2（迁移备份命名锁定 / sidecar 备份只含纯文本）。七套共 **203 项**全绿。
+- 修复：`vectorStore` 配置声明误用 `z.enum` 导致宿主 schemastery 桥加载即炸（插件静默缺席、无任何日志）——改 `z.string`，取值校验由 `pickVectorStore` 白名单承担（非法值回落 inline）。
+
 ## v1.3.1 (2026-12-01)
 
 **hot 块渲染：按调度分排序 + first-fit**

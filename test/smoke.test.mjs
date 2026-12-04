@@ -607,6 +607,45 @@ test('auto 备份保留上限：keep=1 也只删 auto-*，手动备份永远不�
 	assert.deepEqual(names.filter((f) => f.startsWith('cards-')), ['cards-manual-20261103.json']);
 });
 
+// CL-B3（B 组收口）：迁移备份命名锁定 + sidecar 备份覆盖语义
+test('CL-B3：迁移手动备份 cards-预sidecar迁移-* 不被 auto 轮换误删（真实命名模式锁定）', async () => {
+	const { engine, dataDir } = await makeEngine();
+	const dir = join(dataDir, 'backup');
+	await mkdir(dir, { recursive: true });
+	const base = Date.now() - 30 * 86400000;
+	for (const name of ['auto-20261201-1600.json', 'auto-20261202-1600.json']) {
+		await writeFile(join(dir, name), '{}', 'utf8');
+		await utimes(join(dir, name), new Date(base), new Date(base));
+	}
+	// 步骤 M 实际产出的迁移备份命名：cards-预sidecar迁移-YYYYMMDD-HHMMSS.json（秒精度、中文段、无 auto- 前缀）
+	const migration = 'cards-预sidecar迁移-20261202-151511.json';
+	await writeFile(join(dir, migration), '{}', 'utf8');
+	await engine.store.save();
+	assert.equal(await engine.store.backupRotating(1), true);
+	const names = await readdir(dir);
+	assert.equal(names.filter((f) => f.startsWith('auto-')).length, 1, '旧 auto 只留 keep 份');
+	assert.ok(names.includes(migration), '迁移备份（中文后缀、无 auto- 前缀）永不轮换删除');
+});
+
+test('CL-B3：sidecar 库的 auto 备份只含 cards.json 纯文本，向量不进备份（派生数据 rebuild 可重建）', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'dshmem-b3-'));
+	const store = new MemoryStore(join(dir, 'cards.json'), { vectorStore: () => 'sidecar' });
+	await store.load();
+	const card = createCard({ content: 'CL-B3 备份覆盖语义', embedding: new Array(128).fill(0.5), status: Status.ACTIVE });
+	store.put(card);
+	await store.save(); // sidecar 写 vectors.bin/idx + 纯文本 cards.json
+	assert.equal(existsSync(join(dir, 'vectors.bin')), true, '前置：sidecar 产物在场');
+	assert.equal(await store.backupRotating(5), true);
+	const backupDir = join(dir, 'backup');
+	const names = await readdir(backupDir);
+	const backupName = names.find((f) => f.startsWith('auto-') && f.endsWith('.json'));
+	assert.ok(backupName, 'auto 备份已生成');
+	assert.equal(names.filter((f) => f.startsWith('vectors.')).length, 0, 'bin/idx 是派生数据，不进备份（rebuild --all 可重建）');
+	const backupCards = JSON.parse(await readFile(join(backupDir, backupName), 'utf8'));
+	const arr = Array.isArray(backupCards) ? backupCards : backupCards.cards;
+	assert.equal(arr.filter((c) => 'embedding' in c).length, 0, '备份里的卡不带向量（纯文本）');
+});
+
 test('hot 预算观测：渲染统计给出候选/注入/截断数与被截最高分', async () => {
 	// 30 字预算 + 每卡 10 字 → 只装得下前 3 张，剩下的进 dropped
 	const { engine } = await makeEngine({ hotBudgetChars: 30 });

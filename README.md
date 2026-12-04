@@ -165,7 +165,8 @@ ADD / UPDATE / DELETE / NONE；执行是纯代码，可审计、可回放。
 
 | 文件 | 内容 |
 |---|---|
-| `data/cards.json` | 记忆卡本体（原子写：tmp + rename；自动轮换备份 ×5，24h 节流） |
+| `data/cards.json` | 记忆卡本体（纯文本真源，v1.4.0 起默认 `vectorStore: inline` 时含向量；sidecar 模式下只剩原文与元数据，≈0.70 MB/千卡）。原子写：tmp + rename；自动轮换备份 ×5，24h 节流 |
+| `data/vectors.bin` + `data/vectors.idx.json` | sidecar 模式的派生向量（Float32 定长行 + id→行号索引，含 sha256 指纹）。不进备份——换 embedding 模型用 `node scripts/rebuild-vectors.mjs --all` 全量重建 |
 | `data/cold/archive.md` | 软删 / 降冷 / 过期 / 合并落败者的人可读归档 |
 | `data/debug.log` | 召回结论（`debug:true` 时加写入与维护明细） |
 | `data/workspaces.json` | 同名工作区目录的去歧义注册表 |
@@ -215,6 +216,7 @@ node test/live-smoke.mjs               # 端到端（需要真 ollama + bge-m3�
 
 | 版本 | 要点 |
 |---|---|
+| v1.4.0 | **真源与派生分离（B 组）**：embedding 向量出库到 `vectors.bin`（Float32 定长行）+ `vectors.idx.json`（id→行号 + sha256 指纹），`cards.json` 从 16.8 MB 瘦身到 **0.6 MB**（-97%）。新增 `vectorStore` 配置（默认 `inline` 零行为变化）；sidecar 下 load 自动双格式识别、save 三段落盘（bin → idx → cards.json），读侧一致性校验（行结构/尺寸/**指纹**）任一失败整库拒绝（方向=待重建 + 警告），绝不读错位向量。新增迁移脚本（备份/校验/自动回滚/幂等/--dry-run）与重建脚本（换 embedding 模型 `--all` 全量重算）。真库迁移 819 卡 0 半残、48h 观察 819→897 卡零异常、auto 备份单份 15~18 MB → 0.6 MB。新增守卫测试 28 项（truth-derived 12 + migrate-sidecar 14 + 备份断言 2），七套 203 全绿。修 vectorStore 声明 `z.enum` 在宿主 schemastery 桥加载即炸的问题（改 `z.string`，白名单校验在 `pickVectorStore`） |
 | v1.3.1 | hot 块渲染修「高分卡被截」：装填顺序从 hot 成员的重要度序改成**调度分**（`importance × freshness × 命中系数`）降序，同分退回重要度与入参顺序；装填从「装不下就 break」改成 **first-fit**（超长卡只跳过它自己，不再连带挡掉后面的短卡）。观测新增 `oversize`（单张超预算的卡数）；单卡算分抛错/NaN 回落 0 不拦渲染。真库模拟（30 张 hot、正文 4,088 字符、预算 3,500）：注入 19 → 20，被截 11 → 10；预算抬到 4,100 则 0 截断。新增 4 项守卫测试 |
 | v1.3.0 | 无上限增长点封顶：`debug.log` 按 `debugLogMaxBytes`（默认 5 MB）轮转成 `debug.log.1`（只留一份旧日志，每 200 次追加抽样检查，`lib/debuglog.js`）；`data/backup` 的 `auto-*` 备份按 `backupKeep`（默认 5）保留，**手动备份永不自动删**（`lib/store.js` 里 `auto-` 前缀是硬边界）；新增 hot 预算观测日志（步骤 5，只观测不改行为）：每轮渲染记「候选 / 注入 / 截断 / 被截最高调度分 / 用量」。新增 12 项守卫测试（轮转 5 + 备份保留 3 + 观测 3 + copyFile 失败不删 1） |
 | v1.2.0 | dsh 路由备选轮换：`dshFallbackModels` 配置（静态条目 / `{"provider":"auto"}` 动态展开当前可用云端模型）——主模型失败（no adapter / 连不上 / 超时）按序轮换、首个成功即停，外部主动取消不轮换；主路由未配时跳过主模型走备选（忘换模型的兜底）。`parseFallbackModels` 宽松解析（坏条目跳过、坏 JSON 不伤主路由），切换过程走 debug 日志。 |
